@@ -1,0 +1,1312 @@
+(() => {
+  'use strict';
+
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  const CX = 300;
+  const CY = 330;
+  const SX = 41.5;
+  const SY = 35.8;
+  const HOLE_R = 14.2;
+  const PIECE_R = 13.6;
+  const HIT_R = 20.5;
+
+  const STAR_BOUNDARY_AXIAL = [
+    [4, -8], [4, -4], [8, -4], [4, 0], [4, 4], [0, 4],
+    [-4, 8], [-4, 4], [-8, 4], [-4, 0], [-4, -4], [0, -4],
+  ];
+
+  const DIRECTIONS = [[1, 0], [0, 1], [-1, 1], [-1, 0], [0, -1], [1, -1]];
+
+  function buildCoordinates() {
+    const map = new Map();
+    for (let q = -4; q <= 4; q++) {
+      for (let r = -4; r <= 4; r++) {
+        if (Math.abs(q + r) <= 4) map.set(`${q},${r}`, [q, r]);
+      }
+    }
+    for (let depth = 1; depth <= 4; depth++) {
+      for (let q = depth; q <= 4; q++) {
+        let a = q;
+        let b = -4 - depth;
+        for (let k = 0; k < 6; k++) {
+          map.set(`${a},${b}`, [a, b]);
+          const na = -b;
+          const nb = a + b;
+          a = na;
+          b = nb;
+        }
+      }
+    }
+    const cells = Array.from(map.values()).sort((u, v) => (u[1] - v[1]) || (u[0] - v[0]));
+    const ids = new Map();
+    cells.forEach((c, idx) => ids.set(`${c[0]},${c[1]}`, idx));
+    const neighbors = cells.map(([q, r]) => {
+      const list = [];
+      for (const [dq, dr] of DIRECTIONS) {
+        const id = ids.get(`${q + dq},${r + dr}`);
+        if (id !== undefined) list.push(id);
+      }
+      return list;
+    });
+    return { cells, neighbors };
+  }
+
+  const GEOM = buildCoordinates();
+  const HOME_P1 = new Set([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  const HOME_P2 = new Set([111, 112, 113, 114, 115, 116, 117, 118, 119, 120]);
+
+  function initBoard() {
+    return Array.from({ length: 121 }, (_, i) => (HOME_P1.has(i) ? 1 : HOME_P2.has(i) ? 2 : 0));
+  }
+
+  // Persistent connection & session config
+  const STORAGE_API = 'cc121_web_api_base';
+  const STORAGE_TOKEN = 'cc121_web_token';
+  const STORAGE_SESSION = 'cc121_web_session_id';
+  const STORAGE_TESTER = 'cc121_web_tester';
+
+  function normalizeApiBase(raw) {
+    return String(raw || '').trim().replace(/\/+$/, '');
+  }
+
+  function loadInitialConfig() {
+    const params = new URLSearchParams(window.location.search);
+    let apiBase = localStorage.getItem(STORAGE_API) || '';
+    let token = localStorage.getItem(STORAGE_TOKEN) || '';
+    let fromUrl = false;
+    if (params.has('api')) {
+      apiBase = normalizeApiBase(params.get('api'));
+      localStorage.setItem(STORAGE_API, apiBase);
+      fromUrl = true;
+    }
+    if (params.has('token')) {
+      token = (params.get('token') || '').trim();
+      localStorage.setItem(STORAGE_TOKEN, token);
+      fromUrl = true;
+    }
+    // If hosted on a local/tunnel origin (not github.io), default to same-origin when unset
+    if (!fromUrl && !window.location.hostname.endsWith('github.io')) {
+      apiBase = '';
+    }
+    return { apiBase: normalizeApiBase(apiBase), token };
+  }
+
+  const state = {
+    ...loadInitialConfig(),
+    connected: false,
+    authRequired: false,
+    sessionId: localStorage.getItem(STORAGE_SESSION) || '',
+    game: null,
+    selected: null,
+    busy: false,
+    animating: false,
+    animBoard: null,
+    analysisOpen: false,
+    analysis: null,
+    focusedCandPathKey: null,
+    pollTimer: null,
+    draft: {
+      ai1: 'human',
+      ai2: 'v3',
+      useBook: true,
+      bottomFirst: true,
+      testerName: localStorage.getItem(STORAGE_TESTER) || '',
+    },
+  };
+
+  // DOM refs
+  const $ = (id) => document.getElementById(id);
+  const el = {
+    cardP1: $('card-p1'),
+    cardP2: $('card-p2'),
+    p1Name: $('p1-name'),
+    p1Sub: $('p1-sub'),
+    p2Name: $('p2-name'),
+    p2Sub: $('p2-sub'),
+    connBadge: $('conn-badge'),
+    connText: $('conn-text'),
+    turnInfo: $('turn-info'),
+    banner: $('banner'),
+    boardTip: $('board-tip'),
+    layerPlate: $('layer-plate'),
+    layerGrid: $('layer-grid'),
+    layerHoles: $('layer-holes'),
+    layerLastMove: $('layer-last-move'),
+    layerRoutes: $('layer-routes'),
+    layerTargets: $('layer-targets'),
+    layerPieces: $('layer-pieces'),
+    layerOverlays: $('layer-overlays'),
+    layerAnim: $('layer-anim'),
+    layerHits: $('layer-hits'),
+    drawer: $('analysis-drawer'),
+    analysisBadge: $('analysis-badge'),
+    analysisTelemetry: $('analysis-telemetry'),
+    wdlBox: $('wdl-box'),
+    wdlStateBox: $('wdl-state-box'),
+    wdlP1: $('wdl-p1'),
+    wdlDraw: $('wdl-draw'),
+    wdlP2: $('wdl-p2'),
+    barP1: $('bar-p1'),
+    barDraw: $('bar-draw'),
+    barP2: $('bar-p2'),
+    candCount: $('cand-count'),
+    candSortHint: $('cand-sort-hint'),
+    candList: $('cand-list'),
+    btnUndo: $('btn-undo'),
+    btnNew: $('btn-new'),
+    btnToggleAnalysis: $('btn-toggle-analysis'),
+    btnCloseAnalysis: $('btn-close-analysis'),
+    btnNote: $('btn-note'),
+    btnOpenSettings: $('btn-open-settings'),
+    modalSettings: $('modal-settings'),
+    btnCloseSettings: $('btn-close-settings'),
+    presetFirst: $('preset-first'),
+    presetSecond: $('preset-second'),
+    presetPvp: $('preset-pvp'),
+    presetFlip: $('preset-flip'),
+    labelP1Pos: $('label-p1-pos'),
+    labelP2Pos: $('label-p2-pos'),
+    selectP1: $('select-p1'),
+    selectP2: $('select-p2'),
+    chkBook: $('chk-book'),
+    inputTester: $('input-tester'),
+    btnStartGame: $('btn-start-game'),
+    serverDetails: $('server-details'),
+    inputApi: $('input-api'),
+    inputToken: $('input-token'),
+    btnSaveServer: $('btn-save-server'),
+    btnCopyShare: $('btn-copy-share'),
+    serverTestMsg: $('server-test-msg'),
+    modalNote: $('modal-note'),
+    btnCloseNote: $('btn-close-note'),
+    notePly: $('note-ply'),
+    inputNoteText: $('input-note-text'),
+    btnSaveNote: $('btn-save-note'),
+    noteStatus: $('note-status'),
+  };
+
+  function svgEl(tag, attrs = {}) {
+    const node = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      node.setAttribute(k, String(v));
+    }
+    return node;
+  }
+
+  function isFlipped() {
+    return state.game ? Boolean(state.game.bottom_first) : Boolean(state.draft.bottomFirst);
+  }
+
+  function posToPx(pos, flip = isFlipped()) {
+    let [q, r] = GEOM.cells[pos];
+    if (flip) {
+      q = -q;
+      r = -r;
+    }
+    return [CX + (q + r / 2) * SX, CY + r * SY];
+  }
+
+  function formatVisits(n) {
+    n = Math.round(Number(n) || 0);
+    if (n >= 10000) return `${Math.round(n / 1000)}K`;
+    if (n >= 1000) return `${(n / 1000).toFixed(1)}K`;
+    return String(n);
+  }
+
+  function formatPct(val, proven = false) {
+    if (val === null || val === undefined) return '未估计';
+    if (!proven && val >= 0.9995) return '>99.9%';
+    if (!proven && val < 0.0005) return '<0.1%';
+    return `${(val * 100).toFixed(1)}%`;
+  }
+
+  function setConnStatus(mode, text) {
+    el.connBadge.className = `conn-badge ${mode}`;
+    el.connText.textContent = text;
+  }
+
+  function showBanner(kind, message, actionLabel = '', onAction = null) {
+    el.banner.className = `banner ${kind}`;
+    el.banner.innerHTML = '';
+    const span = document.createElement('span');
+    span.textContent = message;
+    el.banner.appendChild(span);
+    if (actionLabel && onAction) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = actionLabel;
+      btn.addEventListener('click', onAction);
+      el.banner.appendChild(btn);
+    }
+  }
+
+  function hideBanner() {
+    el.banner.className = 'banner hidden';
+    el.banner.innerHTML = '';
+  }
+
+  async function apiFetch(path, options = {}) {
+    const base = state.apiBase;
+    const url = `${base}${path}`;
+    const headers = { ...(options.headers || {}) };
+    if (options.body && !headers['Content-Type']) {
+      headers['Content-Type'] = 'application/json';
+    }
+    if (state.token) {
+      headers['X-CC121-Token'] = state.token;
+    }
+    const resp = await fetch(url, { ...options, headers });
+    let data = {};
+    try {
+      data = await resp.json();
+    } catch (_) {
+      data = {};
+    }
+    if (!resp.ok) {
+      const err = new Error(data.error || `请求失败 (${resp.status})`);
+      err.status = resp.status;
+      throw err;
+    }
+    return data;
+  }
+
+  // Static board skeleton (plate + grid + holes + transparent hit targets)
+  function renderBoardSkeleton() {
+    const flip = isFlipped();
+
+    // Hexagram wooden plate
+    el.layerPlate.innerHTML = '';
+    const pts = STAR_BOUNDARY_AXIAL.map(([q, r], idx) => {
+      const px = CX + (q + r / 2) * SX;
+      const py = CY + r * SY;
+      const vx = px - CX;
+      const vy = py - CY;
+      const d = Math.hypot(vx, vy) || 1;
+      const pad = HOLE_R * (idx % 2 === 0 ? 2.15 : 1.18);
+      return `${(px + (vx / d) * pad).toFixed(1)},${(py + (vy / d) * pad).toFixed(1)}`;
+    }).join(' ');
+    el.layerPlate.appendChild(svgEl('polygon', {
+      points: pts,
+      fill: '#ece5d6',
+      stroke: '#ccc1ad',
+      'stroke-width': 2.2,
+      filter: 'url(#plate-shadow)',
+    }));
+
+    // Grid lines
+    el.layerGrid.innerHTML = '';
+    for (let s = 0; s < 121; s++) {
+      const [x1, y1] = posToPx(s, flip);
+      for (const dst of GEOM.neighbors[s]) {
+        if (dst > s) {
+          const [x2, y2] = posToPx(dst, flip);
+          el.layerGrid.appendChild(svgEl('line', {
+            x1: x1.toFixed(1), y1: y1.toFixed(1),
+            x2: x2.toFixed(1), y2: y2.toFixed(1),
+            stroke: '#d2c8b8',
+            'stroke-width': 1.1,
+          }));
+        }
+      }
+    }
+
+    // Holes + hit targets
+    el.layerHoles.innerHTML = '';
+    el.layerHits.innerHTML = '';
+    for (let s = 0; s < 121; s++) {
+      const [q, r] = GEOM.cells[s];
+      const [x, y] = posToPx(s, flip);
+      let fill = '#e2dbcd';
+      if (HOME_P1.has(s)) fill = '#f4d6d2';
+      else if (HOME_P2.has(s)) fill = '#cce8ec';
+      else if (Math.max(Math.abs(q), Math.abs(r), Math.abs(q + r)) > 4) fill = '#e1dee6';
+
+      el.layerHoles.appendChild(svgEl('circle', {
+        cx: x.toFixed(1), cy: y.toFixed(1), r: HOLE_R,
+        fill, stroke: '#c0b6a6', 'stroke-width': 1.4,
+      }));
+
+      const hit = svgEl('circle', {
+        cx: x.toFixed(1), cy: y.toFixed(1), r: HIT_R,
+        class: 'hit-cell',
+        'data-pos': s,
+      });
+      hit.addEventListener('click', () => handleCellClick(s));
+      el.layerHits.appendChild(hit);
+    }
+  }
+
+  function drawArrowRoute(container, path, color, { dashed = false, showNumbers = true, width = 3.8, offset = [0, 0] } = {}) {
+    if (!path || path.length < 2) return;
+    const pts = path.map((pos) => {
+      const [x, y] = posToPx(pos);
+      return [x + offset[0], y + offset[1]];
+    });
+    for (let i = 0; i < pts.length - 1; i++) {
+      const [x1, y1] = pts[i];
+      const [x2, y2] = pts[i + 1];
+      const dx = x2 - x1;
+      const dy = y2 - y1;
+      const dist = Math.hypot(dx, dy);
+      if (dist < 1) continue;
+      const ux = dx / dist;
+      const uy = dy / dist;
+      const sPad = i === 0 ? PIECE_R * 0.9 : (showNumbers ? 9 : 4);
+      const ePad = i === pts.length - 2 ? HOLE_R * 0.9 : (showNumbers ? 9 : 4);
+      const sx = x1 + ux * sPad;
+      const sy = y1 + uy * sPad;
+      const ex = x2 - ux * ePad;
+      const ey = y2 - uy * ePad;
+      const seg = Math.hypot(ex - sx, ey - sy);
+      if (seg < 4) continue;
+
+      const lineAttrs = {
+        x1: sx.toFixed(1), y1: sy.toFixed(1),
+        x2: ex.toFixed(1), y2: ey.toFixed(1),
+        stroke: color,
+        'stroke-width': width,
+        'stroke-linecap': 'round',
+      };
+      if (dashed) lineAttrs['stroke-dasharray'] = '7 5';
+      container.appendChild(svgEl('line', lineAttrs));
+
+      const mx = sx + ux * seg * 0.56;
+      const my = sy + uy * seg * 0.56;
+      const px = -uy;
+      const py = ux;
+      const asz = dashed ? 7.5 : 9;
+      const tip = [mx + ux * asz * 0.68, my + uy * asz * 0.68];
+      const left = [mx - ux * asz * 0.45 + px * asz * 0.55, my - uy * asz * 0.45 + py * asz * 0.55];
+      const right = [mx - ux * asz * 0.45 - px * asz * 0.55, my - uy * asz * 0.45 - py * asz * 0.55];
+      container.appendChild(svgEl('polygon', {
+        points: `${tip[0].toFixed(1)},${tip[1].toFixed(1)} ${left[0].toFixed(1)},${left[1].toFixed(1)} ${right[0].toFixed(1)},${right[1].toFixed(1)}`,
+        fill: color,
+      }));
+    }
+  }
+
+  function drawStepNumbers(container, path, color) {
+    if (!path || path.length <= 2) return;
+    for (let i = 1; i < path.length - 1; i++) {
+      const [x, y] = posToPx(path[i]);
+      container.appendChild(svgEl('circle', { cx: x.toFixed(1), cy: y.toFixed(1), r: 9.5, fill: '#fff' }));
+      container.appendChild(svgEl('circle', { cx: x.toFixed(1), cy: y.toFixed(1), r: 7.8, fill: color }));
+      const txt = svgEl('text', {
+        x: x.toFixed(1), y: (y + 3.6).toFixed(1),
+        'text-anchor': 'middle',
+        fill: '#fff',
+        'font-size': 10.5,
+        'font-weight': 700,
+      });
+      txt.textContent = String(i);
+      container.appendChild(txt);
+    }
+  }
+
+  function getFocusedCandidate() {
+    if (!state.analysisOpen || !state.analysis || !state.analysis.candidates.length) return null;
+    if (!state.focusedCandPathKey) return null;
+    return state.analysis.candidates.find((c) => c.path.join(',') === state.focusedCandPathKey) || null;
+  }
+
+  function sharedDestinations(candidates) {
+    const byEnd = new Map();
+    for (const c of candidates) {
+      const end = c.path[c.path.length - 1];
+      if (!byEnd.has(end)) byEnd.set(end, new Set());
+      byEnd.get(end).add(c.path[0]);
+    }
+    const res = new Set();
+    for (const [end, starts] of byEnd.entries()) {
+      if (starts.size >= 2) res.add(end);
+    }
+    return res;
+  }
+
+  function renderDynamicBoard() {
+    const board = state.animating && state.animBoard
+      ? state.animBoard
+      : (state.game ? state.game.board : initBoard());
+
+    el.layerLastMove.innerHTML = '';
+    el.layerRoutes.innerHTML = '';
+    el.layerTargets.innerHTML = '';
+    el.layerPieces.innerHTML = '';
+    el.layerOverlays.innerHTML = '';
+
+    // Last move subtle trail
+    const lm = state.game && state.game.last_move;
+    if (lm && lm.length >= 2 && !state.animating) {
+      const pts = lm.map((p) => posToPx(p).map((n) => n.toFixed(1)).join(',')).join(' ');
+      el.layerLastMove.appendChild(svgEl('polyline', {
+        points: pts,
+        fill: 'none',
+        stroke: '#dec080',
+        'stroke-width': 3.2,
+        'stroke-linecap': 'round',
+        'stroke-linejoin': 'round',
+      }));
+      const [sx, sy] = posToPx(lm[0]);
+      el.layerLastMove.appendChild(svgEl('circle', {
+        cx: sx.toFixed(1), cy: sy.toFixed(1), r: HOLE_R - 4.5,
+        fill: 'none', stroke: '#d69a2c', 'stroke-width': 2,
+      }));
+    }
+
+    // Focused candidate & shared-destination sibling routes
+    const focused = getFocusedCandidate();
+    const siblings = [];
+    if (focused && state.analysis) {
+      const end = focused.path[focused.path.length - 1];
+      const seen = new Set([focused.path[0]]);
+      for (const c of state.analysis.candidates) {
+        if (c.path[c.path.length - 1] === end && !seen.has(c.path[0])) {
+          seen.add(c.path[0]);
+          siblings.push(c);
+        }
+      }
+      siblings.forEach((sib, idx) => {
+        drawArrowRoute(el.layerRoutes, sib.path, '#6c5cd4', {
+          dashed: true, showNumbers: false, width: 3, offset: idx % 2 === 0 ? [3.5, -2] : [-3.5, 2.5],
+        });
+      });
+      drawArrowRoute(el.layerRoutes, focused.path, '#1c9468', { dashed: false, showNumbers: true, width: 4 });
+    }
+
+    // Reachable destinations for currently selected piece
+    const legalForSelected = (state.selected !== null && state.game && state.game.legal_moves)
+      ? (state.game.legal_moves[String(state.selected)] || [])
+      : [];
+    for (const path of legalForSelected) {
+      const [dx, dy] = posToPx(path[path.length - 1]);
+      el.layerTargets.appendChild(svgEl('circle', {
+        cx: dx.toFixed(1), cy: dy.toFixed(1), r: HOLE_R + 1.5,
+        fill: 'rgba(28, 148, 104, 0.14)',
+        stroke: '#1c9468',
+        'stroke-width': 2.5,
+        class: 'target-pulse',
+      }));
+      el.layerTargets.appendChild(svgEl('circle', {
+        cx: dx.toFixed(1), cy: dy.toFixed(1), r: 4.5,
+        fill: '#1c9468',
+      }));
+    }
+
+    // Pieces
+    const candOrigins = new Set(
+      state.analysisOpen && state.analysis ? state.analysis.candidates.map((c) => c.path[0]) : []
+    );
+    for (let s = 0; s < 121; s++) {
+      const p = board[s];
+      if (!p) continue;
+      const [x, y] = posToPx(s);
+      el.layerPieces.appendChild(svgEl('circle', {
+        cx: x.toFixed(1), cy: y.toFixed(1), r: PIECE_R,
+        fill: p === 1 ? 'url(#grad-red)' : 'url(#grad-cyan)',
+        filter: 'url(#piece-shadow)',
+      }));
+      // Crisp specular highlight
+      el.layerPieces.appendChild(svgEl('circle', {
+        cx: (x - 4.3).toFixed(1), cy: (y - 4.6).toFixed(1), r: 2.3,
+        fill: 'rgba(255,255,255,0.68)',
+      }));
+
+      if (lm && lm[lm.length - 1] === s && !state.animating) {
+        el.layerPieces.appendChild(svgEl('circle', {
+          cx: x.toFixed(1), cy: y.toFixed(1), r: PIECE_R + 3,
+          fill: 'none', stroke: '#d69a2c', 'stroke-width': 2.2,
+        }));
+      }
+      if (candOrigins.has(s) && (!focused || focused.path[0] !== s)) {
+        el.layerPieces.appendChild(svgEl('circle', {
+          cx: x.toFixed(1), cy: y.toFixed(1), r: PIECE_R + 2.8,
+          fill: 'none', stroke: '#ba9856', 'stroke-width': 2,
+        }));
+      }
+      if (state.selected === s) {
+        el.layerPieces.appendChild(svgEl('circle', {
+          cx: x.toFixed(1), cy: y.toFixed(1), r: PIECE_R + 3.8,
+          fill: 'none', stroke: '#d69a2c', 'stroke-width': 3.2,
+        }));
+      }
+    }
+
+    // Origin highlight rings for focused & sibling candidates
+    for (const sib of siblings) {
+      const [sx, sy] = posToPx(sib.path[0]);
+      el.layerPieces.appendChild(svgEl('circle', {
+        cx: sx.toFixed(1), cy: sy.toFixed(1), r: PIECE_R + 3.6,
+        fill: 'none', stroke: '#6c5cd4', 'stroke-width': 3,
+      }));
+    }
+    if (focused) {
+      const [fx, fy] = posToPx(focused.path[0]);
+      el.layerPieces.appendChild(svgEl('circle', {
+        cx: fx.toFixed(1), cy: fy.toFixed(1), r: PIECE_R + 3.8,
+        fill: 'none', stroke: '#1c9468', 'stroke-width': 3.2,
+      }));
+    }
+
+    // Compact KataGo-style on-hole candidate overlays
+    if (state.analysisOpen && !state.animating && state.analysis && state.analysis.candidates.length) {
+      const groups = new Map();
+      for (const c of state.analysis.candidates) {
+        const end = c.path[c.path.length - 1];
+        if (!groups.has(end)) groups.set(end, []);
+        groups.get(end).push(c);
+      }
+      const waypoints = new Set(focused && focused.path.length > 2 ? focused.path.slice(1, -1) : []);
+      const focusKey = focused ? focused.path.join(',') : null;
+      let focusedMarker = null;
+
+      const drawMarker = (end, items, shown, isFocus) => {
+        const [x, y] = posToPx(end);
+        const rad = HOLE_R + 1.2;
+        const topStyle = isFocus || shown.rank === 1;
+        const fill = topStyle ? '#1c9468' : '#e0eed2';
+        const rim = topStyle ? '#126c4c' : '#7ca85c';
+        const txtCol = topStyle ? '#ffffff' : '#262a30';
+        el.layerOverlays.appendChild(svgEl('circle', {
+          cx: x.toFixed(1), cy: y.toFixed(1), r: rad,
+          fill, stroke: rim, 'stroke-width': 1.8,
+        }));
+        const pct = shown.wdl === null
+          ? '--'
+          : (shown.wdl[0] >= 0.9995 && shown.proven ? '100%' : formatPct(shown.wdl[0], shown.proven).replace('%', ''));
+        const t1 = svgEl('text', {
+          x: x.toFixed(1), y: (y - 1).toFixed(1),
+          'text-anchor': 'middle', fill: txtCol,
+          'font-size': pct.length > 4 ? 8.5 : 9.8, 'font-weight': 700,
+        });
+        t1.textContent = pct;
+        el.layerOverlays.appendChild(t1);
+
+        const t2 = svgEl('text', {
+          x: x.toFixed(1), y: (y + 9.2).toFixed(1),
+          'text-anchor': 'middle', fill: txtCol,
+          'font-size': 8.6, 'font-weight': 600,
+        });
+        t2.textContent = `#${shown.rank}`;
+        el.layerOverlays.appendChild(t2);
+
+        if (items.length > 1) {
+          const bx = x + rad - 1;
+          const by = y - rad + 1;
+          el.layerOverlays.appendChild(svgEl('circle', {
+            cx: bx.toFixed(1), cy: by.toFixed(1), r: 7.6,
+            fill: '#6c5cd4', stroke: '#ffffff', 'stroke-width': 1.5,
+          }));
+          const bt = svgEl('text', {
+            x: bx.toFixed(1), y: (by + 3).toFixed(1),
+            'text-anchor': 'middle', fill: '#ffffff',
+            'font-size': 8.2, 'font-weight': 700,
+          });
+          bt.textContent = `×${items.length}`;
+          el.layerOverlays.appendChild(bt);
+        }
+      };
+
+      for (const [end, items] of groups.entries()) {
+        const shown = items.find((c) => c.path.join(',') === focusKey) || items[0];
+        const isFocus = focusKey !== null && shown.path.join(',') === focusKey;
+        if (isFocus) {
+          focusedMarker = { end, items, shown };
+          continue;
+        }
+        if (waypoints.has(end)) {
+          const [x, y] = posToPx(end);
+          el.layerOverlays.appendChild(svgEl('circle', {
+            cx: x.toFixed(1), cy: y.toFixed(1), r: HOLE_R + 1,
+            fill: 'none', stroke: '#7ca85c', 'stroke-width': 2,
+          }));
+          continue;
+        }
+        drawMarker(end, items, shown, false);
+      }
+      if (focused) drawStepNumbers(el.layerOverlays, focused.path, '#1c9468');
+      if (focusedMarker) drawMarker(focusedMarker.end, focusedMarker.items, focusedMarker.shown, true);
+    }
+  }
+
+  function animatePath(boardBefore, path) {
+    return new Promise((resolve) => {
+      if (!path || path.length < 2) {
+        resolve();
+        return;
+      }
+      const player = boardBefore[path[0]];
+      const tempBoard = boardBefore.slice();
+      tempBoard[path[0]] = 0;
+      state.animating = true;
+      state.animBoard = tempBoard;
+      renderDynamicBoard();
+
+      const pts = path.map((pos) => posToPx(pos));
+      const hops = pts.length - 1;
+      const perHop = 260;
+      const totalMs = hops * perHop + 120;
+      const t0 = performance.now();
+
+      const poly = svgEl('polyline', {
+        points: pts.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' '),
+        fill: 'none',
+        stroke: '#d69a2c',
+        'stroke-width': 4.2,
+        'stroke-linecap': 'round',
+        'stroke-linejoin': 'round',
+        opacity: '0.85',
+      });
+      const stone = svgEl('circle', {
+        cx: pts[0][0].toFixed(1),
+        cy: pts[0][1].toFixed(1),
+        r: PIECE_R + 0.8,
+        fill: player === 1 ? 'url(#grad-red)' : 'url(#grad-cyan)',
+        filter: 'url(#piece-shadow)',
+      });
+      el.layerAnim.innerHTML = '';
+      el.layerAnim.appendChild(poly);
+      el.layerAnim.appendChild(stone);
+
+      function step(now) {
+        const elapsed = now - t0;
+        const progress = Math.min(hops, elapsed / perHop);
+        const idx = Math.min(hops - 1, Math.floor(progress));
+        let frac = progress - idx;
+        frac = frac * frac * (3 - 2 * frac);
+        const a = pts[idx];
+        const b = pts[idx + 1];
+        const x = a[0] + (b[0] - a[0]) * frac;
+        const y = a[1] + (b[1] - a[1]) * frac;
+        stone.setAttribute('cx', x.toFixed(1));
+        stone.setAttribute('cy', y.toFixed(1));
+        if (elapsed > hops * perHop) {
+          const fade = Math.max(0, 1 - (elapsed - hops * perHop) / 120);
+          poly.setAttribute('opacity', (0.85 * fade).toFixed(2));
+        }
+        if (elapsed < totalMs) {
+          requestAnimationFrame(step);
+        } else {
+          el.layerAnim.innerHTML = '';
+          state.animating = false;
+          state.animBoard = null;
+          resolve();
+        }
+      }
+      requestAnimationFrame(step);
+    });
+  }
+
+  function renderHeaderAndControls() {
+    const g = state.game;
+    if (!g) {
+      el.btnUndo.disabled = true;
+      el.btnNote.disabled = true;
+      return;
+    }
+    const flip = Boolean(g.bottom_first);
+    const res = g.result;
+    const ongoing = res.winner === null;
+    el.cardP1.classList.toggle('active', ongoing && g.player === 1);
+    el.cardP2.classList.toggle('active', ongoing && g.player === 2);
+
+    el.p1Name.textContent = `先手·红（${g.ai_short['1']}）`;
+    el.p2Name.textContent = `后手·青（${g.ai_short['2']}）`;
+
+    const p1Pos = flip ? '下方' : '上方';
+    const p2Pos = flip ? '上方' : '下方';
+    const p1State = ongoing ? (g.player === 1 ? '行棋' : '等待') : (res.winner === 1 ? '获胜' : res.winner === 0 ? '和棋' : '落败');
+    const p2State = ongoing ? (g.player === 2 ? '行棋' : '等待') : (res.winner === 2 ? '获胜' : res.winner === 0 ? '和棋' : '落败');
+    el.p1Sub.textContent = `${p1State} · ${p1Pos} · ${g.goal_counts['1']}/10`;
+    el.p2Sub.textContent = `${p2State} · ${p2Pos} · ${g.goal_counts['2']}/10`;
+
+    el.turnInfo.textContent = ongoing
+      ? `第 ${g.turn_no} 回合 · ${g.ply} 手${g.last_source ? ' · ' + g.last_source : ''}`
+      : (res.truncated ? `第 ${g.ply} 手 · 达到限步截断` : (res.winner === 0 ? '终局 · 真和棋' : `终局 · P${res.winner} 获胜`));
+
+    el.btnUndo.disabled = state.busy || state.animating || !g.can_undo;
+    el.btnNote.disabled = !state.sessionId;
+    el.btnToggleAnalysis.classList.toggle('active', state.analysisOpen);
+    el.btnToggleAnalysis.textContent = state.analysisOpen ? '收起分析' : 'AI 分析';
+
+    if (!ongoing) {
+      showBanner(
+        res.truncated ? 'warn' : 'done',
+        res.text || `对局结束（${res.reason}）`,
+        '写复盘备注',
+        () => openNoteModal()
+      );
+      el.boardTip.textContent = `终局原因：${res.reason}（本局棋谱已自动保存在主机本地）`;
+    } else if (state.busy && g.need_ai) {
+      el.boardTip.textContent = `AI（${g.ai_short[String(g.player)]}）思考中…`;
+    } else if (state.selected !== null) {
+      const cnt = (g.legal_moves[String(state.selected)] || []).length;
+      el.boardTip.textContent = `已选中棋子 ${state.selected}（${cnt} 个可达落点）· 点击绿色高亮格落子`;
+    } else if (!g.need_ai) {
+      const sideText = g.player === 1 ? (flip ? '下方红棋' : '上方红棋') : (flip ? '上方青棋' : '下方青棋');
+      el.boardTip.textContent = `轮到你走（${sideText}）：点击己方棋子，再点绿圈落子`;
+    }
+  }
+
+  function renderAnalysisDrawer() {
+    el.drawer.classList.toggle('collapsed', !state.analysisOpen);
+    if (!state.analysisOpen) return;
+
+    const a = state.analysis;
+    if (!a) {
+      el.analysisBadge.textContent = '实验模型 · 未校准';
+      el.analysisTelemetry.className = 'telemetry';
+      el.analysisTelemetry.textContent = '正在启动后台实时搜索…';
+      el.wdlBox.classList.add('hidden');
+      el.wdlStateBox.className = 'wdl-state-box info';
+      el.wdlStateBox.textContent = '后台实时搜索启动中，模拟量与胜率将持续刷新…';
+      el.candList.innerHTML = '<div class="empty-tip">等待首批候选…</div>';
+      return;
+    }
+
+    el.analysisBadge.textContent = a.badge || '实验模型 · 未校准';
+    if (a.pondering && a.simulations > 0) {
+      el.analysisTelemetry.className = 'telemetry live';
+      el.analysisTelemetry.textContent = `● 实时搜索中 · ${formatVisits(a.simulations)} 模拟 · ${Math.round(a.speed)} v/s`;
+    } else {
+      el.analysisTelemetry.className = 'telemetry';
+      el.analysisTelemetry.textContent = `独立分析模型 · ${formatVisits(a.simulations)} 模拟 · 不改动现役 v3`;
+    }
+
+    const exact = (a.text || '').startsWith('规则已证');
+    if (a.status === 'ready' && a.root_probs) {
+      el.wdlBox.classList.remove('hidden');
+      el.wdlStateBox.className = 'wdl-state-box hidden';
+      const [p1, dr, p2] = a.root_probs;
+      el.wdlP1.textContent = `P1 胜 ${formatPct(p1, exact)}`;
+      el.wdlDraw.textContent = `和 ${formatPct(dr, exact)}`;
+      el.wdlP2.textContent = `P2 胜 ${formatPct(p2, exact)}`;
+      el.barP1.style.width = `${(p1 * 100).toFixed(2)}%`;
+      el.barDraw.style.width = `${(dr * 100).toFixed(2)}%`;
+      el.barP2.style.width = `${(p2 * 100).toFixed(2)}%`;
+    } else {
+      el.wdlBox.classList.add('hidden');
+      const cls = a.status === 'computing' ? 'info'
+        : a.status === 'missing' ? 'warn'
+        : a.status === 'error' ? 'err' : 'term';
+      el.wdlStateBox.className = `wdl-state-box ${cls}`;
+      el.wdlStateBox.textContent = a.text || '状态更新中…';
+    }
+
+    const cands = a.candidates || [];
+    el.candCount.textContent = `全部候选 (${cands.length})`;
+    el.candSortHint.textContent = a.proven_any ? '必胜优先 · 必败靠后' : '按访问数排序';
+
+    if (!cands.length) {
+      el.candList.innerHTML = `<div class="empty-tip">${
+        a.status === 'computing' ? '正在搜索当前局面的前 5 候选…'
+          : a.status === 'terminal' ? '对局已结束，无需候选分析'
+          : a.status === 'missing' ? '主机未配置独立 WDL 模型，现役棋手不受影响'
+          : '暂无可展示的候选走法'
+      }</div>`;
+      return;
+    }
+
+    const shared = sharedDestinations(cands);
+    const maxV = Math.max(1, ...cands.map((c) => c.visits));
+    const focused = getFocusedCandidate();
+    const canHumanPlay = Boolean(state.game && !state.game.need_ai && state.game.result.winner === null && !state.busy && !state.animating);
+
+    el.candList.innerHTML = '';
+    for (const c of cands) {
+      const pathKey = c.path.join(',');
+      const end = c.path[c.path.length - 1];
+      const isFocused = state.focusedCandPathKey === pathKey;
+      const isShared = shared.has(end);
+      const isSharedPeer = !isFocused && isShared && focused && focused.path[focused.path.length - 1] === end;
+
+      const card = document.createElement('div');
+      card.className = `cand-card${isFocused ? ' focused' : ''}${isSharedPeer ? ' shared-peer' : ''}`;
+      card.addEventListener('click', () => {
+        state.focusedCandPathKey = isFocused ? null : pathKey;
+        renderDynamicBoard();
+        renderAnalysisDrawer();
+      });
+
+      const hops = c.path.length - 1;
+      const hopText = hops >= 2 ? `${hops}连跳` : '邻步';
+      const wTxt = c.wdl ? formatPct(c.wdl[0], c.proven) : '未估计';
+      const wdlLine = c.wdl
+        ? `胜 ${formatPct(c.wdl[0], c.proven)} · 和 ${formatPct(c.wdl[1], c.proven)} · 负 ${formatPct(c.wdl[2], c.proven)}`
+        : '该招尚无有效估值';
+      const vPrefix = c.proven ? '已证 · ' : c.reference ? '续弈 · ' : '';
+      const pctBar = Math.max(4, Math.round((c.visits / maxV) * 100));
+
+      card.innerHTML = `
+        <div class="cand-top">
+          <span class="rank-dot${isShared && !isFocused ? ' shared' : ''}">${c.rank}</span>
+          <span class="cand-move">子 ${c.path[0]}→${end}</span>
+          <span class="tag-chip">${hopText}</span>
+          ${isShared ? `<span class="tag-chip shared">共终点${end}</span>` : ''}
+          ${c.partial ? `<span class="tag-chip shared">部分限步</span>` : ''}
+          <span class="cand-win">${wTxt}</span>
+        </div>
+        <div class="cand-mid">
+          <span>${wdlLine}</span>
+          <span>${vPrefix}访问 ${formatVisits(c.visits)}</span>
+        </div>
+        <div class="visit-track">
+          <div class="visit-fill${isShared && !isFocused ? ' shared' : ''}" style="width:${pctBar}%"></div>
+        </div>
+        <div class="cand-foot">
+          <span class="cand-route">路线：${c.path.join('→')}</span>
+        </div>
+      `;
+
+      if (canHumanPlay) {
+        const playBtn = document.createElement('button');
+        playBtn.type = 'button';
+        playBtn.className = 'play-cand-btn';
+        playBtn.textContent = '走这步';
+        playBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          submitHumanMove(c.path);
+        });
+        card.querySelector('.cand-foot').appendChild(playBtn);
+      }
+
+      el.candList.appendChild(card);
+    }
+  }
+
+  function clearAnalysisClientState() {
+    state.analysis = null;
+    state.focusedCandPathKey = null;
+    if (state.analysisOpen) renderAnalysisDrawer();
+  }
+
+  function applyGameState(newState, { rebuildSkeleton = false } = {}) {
+    const prevFlip = state.game ? Boolean(state.game.bottom_first) : null;
+    state.game = newState;
+    state.sessionId = newState.session_id;
+    localStorage.setItem(STORAGE_SESSION, state.sessionId);
+    state.selected = null;
+    if (newState.result.winner === null) hideBanner();
+    if (rebuildSkeleton || prevFlip !== Boolean(newState.bottom_first)) {
+      renderBoardSkeleton();
+    }
+    renderDynamicBoard();
+    renderHeaderAndControls();
+  }
+
+  async function handleCellClick(pos) {
+    if (!state.game || state.busy || state.animating) return;
+    if (state.game.result.winner !== null || state.game.need_ai) return;
+
+    // 1) If a piece is selected and user tapped a legal destination -> execute move
+    if (state.selected !== null) {
+      const legal = state.game.legal_moves[String(state.selected)] || [];
+      const chosen = legal.find((p) => p[p.length - 1] === pos);
+      if (chosen) {
+        await submitHumanMove(chosen);
+        return;
+      }
+    }
+
+    // 2) Tapping own piece selects it
+    if (state.game.board[pos] === state.game.player && state.game.legal_moves[String(pos)]) {
+      state.selected = (state.selected === pos) ? null : pos;
+      renderDynamicBoard();
+      renderHeaderAndControls();
+      return;
+    }
+
+    // 3) Tapping elsewhere deselects
+    if (state.selected !== null) {
+      state.selected = null;
+      renderDynamicBoard();
+      renderHeaderAndControls();
+    }
+  }
+
+  async function submitHumanMove(path) {
+    if (!state.game || state.busy || state.animating) return;
+    state.busy = true;
+    state.selected = null;
+    clearAnalysisClientState();
+    renderHeaderAndControls();
+    const boardBefore = state.game.board.slice();
+    try {
+      const nextState = await apiFetch('/api/game/move', {
+        method: 'POST',
+        body: JSON.stringify({ session_id: state.sessionId, path }),
+      });
+      await animatePath(boardBefore, path);
+      applyGameState(nextState);
+      state.busy = false;
+      renderHeaderAndControls();
+      if (nextState.need_ai) {
+        await triggerAiTurn();
+      } else if (state.analysisOpen) {
+        pollAnalysisOnce();
+      }
+    } catch (err) {
+      state.busy = false;
+      showBanner('error', err.message || '落子失败');
+      renderHeaderAndControls();
+    }
+  }
+
+  async function triggerAiTurn() {
+    if (!state.game || state.busy || state.animating || !state.game.need_ai) return;
+    state.busy = true;
+    clearAnalysisClientState();
+    renderHeaderAndControls();
+    const boardBefore = state.game.board.slice();
+    try {
+      const nextState = await apiFetch('/api/game/ai_step', {
+        method: 'POST',
+        body: JSON.stringify({ session_id: state.sessionId }),
+      });
+      if (nextState.ai_move && nextState.ai_move.path) {
+        await animatePath(boardBefore, nextState.ai_move.path);
+      }
+      applyGameState(nextState);
+      state.busy = false;
+      renderHeaderAndControls();
+      if (nextState.need_ai) {
+        setTimeout(() => triggerAiTurn(), 180);
+      } else if (state.analysisOpen) {
+        pollAnalysisOnce();
+      }
+    } catch (err) {
+      state.busy = false;
+      showBanner('error', `AI 思考中断：${err.message}`, '重试 AI 走棋', () => triggerAiTurn());
+      renderHeaderAndControls();
+    }
+  }
+
+  async function doUndo() {
+    if (!state.game || state.busy || state.animating || !state.game.can_undo) return;
+    state.busy = true;
+    clearAnalysisClientState();
+    renderHeaderAndControls();
+    try {
+      const nextState = await apiFetch('/api/game/undo', {
+        method: 'POST',
+        body: JSON.stringify({ session_id: state.sessionId }),
+      });
+      applyGameState(nextState);
+      state.busy = false;
+      renderHeaderAndControls();
+      if (state.analysisOpen) pollAnalysisOnce();
+    } catch (err) {
+      state.busy = false;
+      showBanner('error', err.message || '悔棋失败');
+      renderHeaderAndControls();
+    }
+  }
+
+  async function startNewGameFromDraft() {
+    state.busy = true;
+    clearAnalysisClientState();
+    hideBanner();
+    try {
+      localStorage.setItem(STORAGE_TESTER, state.draft.testerName || '');
+      const nextState = await apiFetch('/api/game/new', {
+        method: 'POST',
+        body: JSON.stringify({
+          ai_p1: state.draft.ai1,
+          ai_p2: state.draft.ai2,
+          use_book: state.draft.useBook,
+          bottom_first: state.draft.bottomFirst,
+          tester_name: state.draft.testerName,
+        }),
+      });
+      closeSettingsModal();
+      applyGameState(nextState, { rebuildSkeleton: true });
+      state.busy = false;
+      renderHeaderAndControls();
+      if (nextState.need_ai) {
+        await triggerAiTurn();
+      } else if (state.analysisOpen) {
+        pollAnalysisOnce();
+      }
+    } catch (err) {
+      state.busy = false;
+      el.serverTestMsg.className = 'server-msg err';
+      el.serverTestMsg.textContent = err.message || '创建对局失败';
+      el.serverDetails.open = true;
+      showBanner('error', `无法开始对局：${err.message}`);
+    }
+  }
+
+  async function pollAnalysisOnce() {
+    if (!state.connected || !state.sessionId || !state.analysisOpen) return;
+    if (document.hidden || state.animating) return;
+    try {
+      const snap = await apiFetch(`/api/game/analysis?session_id=${encodeURIComponent(state.sessionId)}&enabled=1`);
+      if (!state.analysisOpen) return;
+      if (state.game && (snap.generation !== state.game.generation || snap.ply !== state.game.ply)) {
+        return;
+      }
+      state.analysis = snap;
+      if (state.focusedCandPathKey && !snap.candidates.some((c) => c.path.join(',') === state.focusedCandPathKey)) {
+        state.focusedCandPathKey = null;
+      }
+      renderDynamicBoard();
+      renderAnalysisDrawer();
+    } catch (_) {
+      // Transient polling errors don't interrupt gameplay
+    }
+  }
+
+  function startAnalysisPolling() {
+    stopAnalysisPolling();
+    pollAnalysisOnce();
+    state.pollTimer = setInterval(pollAnalysisOnce, 450);
+  }
+
+  function stopAnalysisPolling() {
+    if (state.pollTimer) {
+      clearInterval(state.pollTimer);
+      state.pollTimer = null;
+    }
+  }
+
+  async function setAnalysisOpen(open) {
+    state.analysisOpen = Boolean(open);
+    if (state.analysisOpen) {
+      state.analysis = null;
+      state.focusedCandPathKey = null;
+      renderAnalysisDrawer();
+      renderHeaderAndControls();
+      startAnalysisPolling();
+    } else {
+      stopAnalysisPolling();
+      state.analysis = null;
+      state.focusedCandPathKey = null;
+      renderDynamicBoard();
+      renderAnalysisDrawer();
+      renderHeaderAndControls();
+      if (state.connected && state.sessionId) {
+        apiFetch(`/api/game/analysis?session_id=${encodeURIComponent(state.sessionId)}&enabled=0`).catch(() => {});
+      }
+    }
+  }
+
+  // Settings modal sync
+  function syncSettingsUI() {
+    const d = state.draft;
+    el.selectP1.value = d.ai1;
+    el.selectP2.value = d.ai2;
+    el.chkBook.checked = d.useBook;
+    el.inputTester.value = d.testerName;
+    el.inputApi.value = state.apiBase;
+    el.inputToken.value = state.token;
+
+    el.labelP1Pos.textContent = `先手 · 红方 P1（${d.bottomFirst ? '下方出发' : '上方出发'}）`;
+    el.labelP2Pos.textContent = `后手 · 青方 P2（${d.bottomFirst ? '上方出发' : '下方出发'}）`;
+
+    const isFirstBottom = d.ai1 === 'human' && d.ai2 !== 'human' && d.bottomFirst;
+    const isSecondBottom = d.ai1 !== 'human' && d.ai2 === 'human' && !d.bottomFirst;
+    const isPvp = d.ai1 === 'human' && d.ai2 === 'human';
+
+    el.presetFirst.className = `preset-btn${isFirstBottom ? ' active-red' : ''}`;
+    el.presetSecond.className = `preset-btn${isSecondBottom ? ' active-cyan' : ''}`;
+    el.presetPvp.className = `preset-btn${isPvp ? ' active-green' : ''}`;
+    el.presetFlip.className = `preset-btn${d.bottomFirst ? ' active-info' : ''}`;
+    el.presetFlip.textContent = d.bottomFirst ? '先手在下方' : '先手在上方';
+  }
+
+  function openSettingsModal({ openServerSection = false } = {}) {
+    if (state.game) {
+      state.draft.ai1 = state.game.ai['1'];
+      state.draft.ai2 = state.game.ai['2'];
+      state.draft.useBook = Boolean(state.game.use_book);
+      state.draft.bottomFirst = Boolean(state.game.bottom_first);
+      state.draft.testerName = state.game.tester_name || state.draft.testerName;
+    }
+    syncSettingsUI();
+    el.serverDetails.open = Boolean(openServerSection);
+    el.serverTestMsg.textContent = '';
+    el.modalSettings.classList.remove('hidden');
+  }
+
+  function closeSettingsModal() {
+    el.modalSettings.classList.add('hidden');
+  }
+
+  function openNoteModal() {
+    el.notePly.textContent = state.game ? String(state.game.ply) : '0';
+    el.inputNoteText.value = '';
+    el.noteStatus.textContent = '';
+    el.modalNote.classList.remove('hidden');
+    setTimeout(() => el.inputNoteText.focus(), 40);
+  }
+
+  function closeNoteModal() {
+    el.modalNote.classList.add('hidden');
+  }
+
+  async function checkConnectionAndBoot() {
+    // GitHub Pages without configured backend URL
+    if (window.location.hostname.endsWith('github.io') && !state.apiBase) {
+      setConnStatus('offline', '未配置本地服务器');
+      renderBoardSkeleton();
+      renderDynamicBoard();
+      showBanner('warn', '尚未配置本地 AI 服务器地址，请点击设置填写主机的 HTTPS 隧道地址', '去填写', () => openSettingsModal({ openServerSection: true }));
+      openSettingsModal({ openServerSection: true });
+      return false;
+    }
+
+    setConnStatus('connecting', '连接中…');
+    try {
+      const health = await apiFetch('/api/health');
+      state.connected = true;
+      state.authRequired = Boolean(health.auth_required);
+      setConnStatus('online', '已连本地 AI');
+      hideBanner();
+
+      if (state.sessionId) {
+        try {
+          const existing = await apiFetch(`/api/game/state?session_id=${encodeURIComponent(state.sessionId)}`);
+          applyGameState(existing, { rebuildSkeleton: true });
+          if (existing.need_ai) await triggerAiTurn();
+          return true;
+        } catch (err) {
+          if (err.status === 401) {
+            setConnStatus('offline', '需要访问口令');
+            showBanner('warn', '主机开启了访问口令保护，请在设置中填写口令', '填写口令', () => openSettingsModal({ openServerSection: true }));
+            return false;
+          }
+          // Session expired on host restart; create a clean new game automatically
+          state.sessionId = '';
+          localStorage.removeItem(STORAGE_SESSION);
+        }
+      }
+      await startNewGameFromDraft();
+      return true;
+    } catch (err) {
+      state.connected = false;
+      setConnStatus('offline', '未连上主机');
+      renderBoardSkeleton();
+      renderDynamicBoard();
+      showBanner(
+        'error',
+        `暂未连上本地 AI 服务器（${err.message}）。请确认主机已运行 web121_server.py 及隧道。`,
+        '连接设置',
+        () => openSettingsModal({ openServerSection: true })
+      );
+      return false;
+    }
+  }
+
+  // Event bindings
+  el.btnOpenSettings.addEventListener('click', () => openSettingsModal());
+  el.btnNew.addEventListener('click', () => openSettingsModal());
+  el.btnCloseSettings.addEventListener('click', closeSettingsModal);
+  el.modalSettings.addEventListener('click', (e) => { if (e.target === el.modalSettings) closeSettingsModal(); });
+
+  el.presetFirst.addEventListener('click', () => {
+    const opp = state.draft.ai2 !== 'human' ? state.draft.ai2 : (state.draft.ai1 !== 'human' ? state.draft.ai1 : 'v3');
+    state.draft.ai1 = 'human';
+    state.draft.ai2 = opp;
+    state.draft.bottomFirst = true;
+    syncSettingsUI();
+  });
+  el.presetSecond.addEventListener('click', () => {
+    const opp = state.draft.ai1 !== 'human' ? state.draft.ai1 : (state.draft.ai2 !== 'human' ? state.draft.ai2 : 'v3');
+    state.draft.ai1 = opp;
+    state.draft.ai2 = 'human';
+    state.draft.bottomFirst = false;
+    syncSettingsUI();
+  });
+  el.presetPvp.addEventListener('click', () => {
+    state.draft.ai1 = 'human';
+    state.draft.ai2 = 'human';
+    syncSettingsUI();
+  });
+  el.presetFlip.addEventListener('click', () => {
+    state.draft.bottomFirst = !state.draft.bottomFirst;
+    syncSettingsUI();
+  });
+
+  el.selectP1.addEventListener('change', () => { state.draft.ai1 = el.selectP1.value; syncSettingsUI(); });
+  el.selectP2.addEventListener('change', () => { state.draft.ai2 = el.selectP2.value; syncSettingsUI(); });
+  el.chkBook.addEventListener('change', () => { state.draft.useBook = el.chkBook.checked; });
+  el.inputTester.addEventListener('input', () => { state.draft.testerName = el.inputTester.value; });
+
+  el.btnStartGame.addEventListener('click', startNewGameFromDraft);
+  el.btnUndo.addEventListener('click', doUndo);
+  el.btnToggleAnalysis.addEventListener('click', () => setAnalysisOpen(!state.analysisOpen));
+  el.btnCloseAnalysis.addEventListener('click', () => setAnalysisOpen(false));
+
+  el.btnSaveServer.addEventListener('click', async () => {
+    state.apiBase = normalizeApiBase(el.inputApi.value);
+    state.token = el.inputToken.value.trim();
+    localStorage.setItem(STORAGE_API, state.apiBase);
+    localStorage.setItem(STORAGE_TOKEN, state.token);
+    el.serverTestMsg.className = 'server-msg';
+    el.serverTestMsg.textContent = '正在测试连接…';
+    const ok = await checkConnectionAndBoot();
+    if (ok) {
+      el.serverTestMsg.className = 'server-msg';
+      el.serverTestMsg.textContent = '连接成功！已就绪。';
+    } else {
+      el.serverTestMsg.className = 'server-msg err';
+      el.serverTestMsg.textContent = '连接失败，请核对隧道 HTTPS 地址与口令。';
+    }
+  });
+
+  el.btnCopyShare.addEventListener('click', async () => {
+    const api = normalizeApiBase(el.inputApi.value) || state.apiBase;
+    const tok = el.inputToken.value.trim() || state.token;
+    if (!api) {
+      el.serverTestMsg.className = 'server-msg err';
+      el.serverTestMsg.textContent = '请先在上方填入隧道的 https:// 公网地址，再复制给专家。';
+      return;
+    }
+    const basePage = window.location.hostname.endsWith('github.io')
+      ? `${window.location.origin}${window.location.pathname}`
+      : 'https://liuzr-523.github.io/chinese-checkers/';
+    const q = new URLSearchParams({ api });
+    if (tok) q.set('token', tok);
+    const shareUrl = `${basePage}?${q.toString()}`;
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      el.serverTestMsg.className = 'server-msg';
+      el.serverTestMsg.textContent = `已复制分享链接：${shareUrl}`;
+    } catch (_) {
+      el.serverTestMsg.className = 'server-msg';
+      el.serverTestMsg.textContent = shareUrl;
+    }
+  });
+
+  el.btnNote.addEventListener('click', openNoteModal);
+  el.btnCloseNote.addEventListener('click', closeNoteModal);
+  el.modalNote.addEventListener('click', (e) => { if (e.target === el.modalNote) closeNoteModal(); });
+  el.btnSaveNote.addEventListener('click', async () => {
+    const text = el.inputNoteText.value.trim();
+    if (!text) {
+      el.noteStatus.className = 'server-msg err';
+      el.noteStatus.textContent = '请先输入备注内容';
+      return;
+    }
+    try {
+      await apiFetch('/api/game/note', {
+        method: 'POST',
+        body: JSON.stringify({
+          session_id: state.sessionId,
+          note: text,
+          tester_name: state.draft.testerName,
+        }),
+      });
+      el.noteStatus.className = 'server-msg';
+      el.noteStatus.textContent = '已保存到主机本地棋谱存档！';
+      setTimeout(closeNoteModal, 650);
+    } catch (err) {
+      el.noteStatus.className = 'server-msg err';
+      el.noteStatus.textContent = err.message || '保存失败';
+    }
+  });
+
+  // Boot
+  renderBoardSkeleton();
+  renderDynamicBoard();
+  checkConnectionAndBoot();
+})();

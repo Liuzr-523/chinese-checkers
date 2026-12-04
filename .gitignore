@@ -13,6 +13,7 @@ __pycache__/
 *.log
 *.out
 .DS_Store
+/logs/
 
 # play_turn.py 运行时生成的临时对局状态
 game_state.json

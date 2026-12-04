@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#f4f1ea" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <title>中国跳棋 · 121格在线对弈测试</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <div id="app" class="app">
+    <!-- Top header: player badges & connection status -->
+    <header class="topbar">
+      <div class="players-row">
+        <div id="card-p1" class="player-pill p1">
+          <span class="dot red"></span>
+          <div class="pill-text">
+            <div id="p1-name" class="pill-title">先手·红（你）</div>
+            <div id="p1-sub" class="pill-sub">下方 · 0/10</div>
+          </div>
+        </div>
+        <span class="vs-label">VS</span>
+        <div id="card-p2" class="player-pill p2">
+          <span class="dot cyan"></span>
+          <div class="pill-text">
+            <div id="p2-name" class="pill-title">后手·青（现役 v3）</div>
+            <div id="p2-sub" class="pill-sub">上方 · 0/10</div>
+          </div>
+        </div>
+      </div>
+      <div class="topbar-meta">
+        <span id="conn-badge" class="conn-badge connecting" title="服务器连接状态">
+          <span class="conn-dot"></span>
+          <span id="conn-text">连接中…</span>
+        </span>
+        <span id="turn-info" class="turn-info">第 1 回合 · 0 手</span>
+        <button id="btn-open-settings" class="icon-btn" type="button">对局设置</button>
+      </div>
+    </header>
+
+    <!-- Banner when disconnected or game ended -->
+    <div id="banner" class="banner hidden"></div>
+
+    <!-- Main workspace: board + collapsible analysis drawer -->
+    <main class="workspace">
+      <section class="board-stage">
+        <div class="board-wrap">
+          <svg id="board-svg" class="board-svg" viewBox="0 0 600 660" role="img" aria-label="121格中国跳棋棋盘">
+            <defs>
+              <radialGradient id="grad-red" cx="35%" cy="30%" r="68%">
+                <stop offset="0%" stop-color="#f59890" />
+                <stop offset="35%" stop-color="#cc4844" />
+                <stop offset="100%" stop-color="#8a262a" />
+              </radialGradient>
+              <radialGradient id="grad-cyan" cx="35%" cy="30%" r="68%">
+                <stop offset="0%" stop-color="#8ad2dc" />
+                <stop offset="35%" stop-color="#2c8694" />
+                <stop offset="100%" stop-color="#185462" />
+              </radialGradient>
+              <filter id="piece-shadow" x="-25%" y="-25%" width="150%" height="150%">
+                <feDropShadow dx="0" dy="2.5" stdDeviation="1.8" flood-color="#5c5243" flood-opacity="0.35" />
+              </filter>
+              <filter id="plate-shadow" x="-5%" y="-5%" width="112%" height="112%">
+                <feDropShadow dx="2" dy="4" stdDeviation="4" flood-color="#8d8270" flood-opacity="0.28" />
+              </filter>
+            </defs>
+            <g id="layer-plate"></g>
+            <g id="layer-grid"></g>
+            <g id="layer-holes"></g>
+            <g id="layer-last-move"></g>
+            <g id="layer-routes"></g>
+            <g id="layer-targets"></g>
+            <g id="layer-pieces"></g>
+            <g id="layer-overlays"></g>
+            <g id="layer-anim"></g>
+            <g id="layer-hits"></g>
+          </svg>
+        </div>
+        <div id="board-tip" class="board-tip">点击下方己方棋子，再点高亮绿圈落子</div>
+      </section>
+
+      <!-- Collapsible Live Analysis Drawer (collapsed by default for clean blind expert testing) -->
+      <aside id="analysis-drawer" class="analysis-drawer collapsed">
+        <div class="drawer-head">
+          <div class="drawer-title-row">
+            <h2>AI 候选分析</h2>
+            <span id="analysis-badge" class="badge-exp">实验模型 · 未校准</span>
+            <button id="btn-close-analysis" class="drawer-close" type="button" aria-label="收起分析">收起</button>
+          </div>
+          <div id="analysis-telemetry" class="telemetry">独立分析模型 · 不改动现役 v3</div>
+          <div id="wdl-box" class="wdl-box">
+            <div class="wdl-labels">
+              <span id="wdl-p1" class="c-red">P1 胜 --</span>
+              <span id="wdl-draw" class="c-muted">和 --</span>
+              <span id="wdl-p2" class="c-cyan">P2 胜 --</span>
+            </div>
+            <div class="wdl-bar">
+              <div id="bar-p1" class="bar-seg seg-p1" style="width: 34%"></div>
+              <div id="bar-draw" class="bar-seg seg-draw" style="width: 32%"></div>
+              <div id="bar-p2" class="bar-seg seg-p2" style="width: 34%"></div>
+            </div>
+          </div>
+          <div id="wdl-state-box" class="wdl-state-box hidden"></div>
+          <div class="cand-toolbar">
+            <span id="cand-count" class="cand-count">前 5 候选</span>
+            <span id="cand-sort-hint" class="cand-sort-hint">按访问数排序</span>
+          </div>
+        </div>
+        <div id="cand-list" class="cand-list">
+          <div class="empty-tip">点击底部「AI 分析」开启实时搜索</div>
+        </div>
+      </aside>
+    </main>
+
+    <!-- Thumb-friendly bottom bar -->
+    <footer class="bottombar">
+      <button id="btn-undo" class="action-btn" type="button" disabled>悔棋</button>
+      <button id="btn-new" class="action-btn" type="button">新对局</button>
+      <button id="btn-toggle-analysis" class="action-btn toggle-btn" type="button">AI 分析</button>
+      <button id="btn-note" class="action-btn" type="button">复盘备注</button>
+    </footer>
+  </div>
+
+  <!-- Settings & New Game Modal -->
+  <div id="modal-settings" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="settings-title">对局设置 · strict121</h2>
+        <button id="btn-close-settings" class="modal-x" type="button" aria-label="关闭">×</button>
+      </div>
+
+      <div class="preset-grid">
+        <button id="preset-first" class="preset-btn active-red" type="button">我先手（在下）</button>
+        <button id="preset-second" class="preset-btn" type="button">我后手（在下）</button>
+        <button id="preset-pvp" class="preset-btn" type="button">双人本地</button>
+        <button id="preset-flip" class="preset-btn" type="button">先手在下方</button>
+      </div>
+
+      <div class="seat-group">
+        <label class="seat-row red-row">
+          <span class="seat-info">
+            <strong id="label-p1-pos">先手 · 红方 P1（下方出发）</strong>
+            <small>先行第 1 手</small>
+          </span>
+          <select id="select-p1" class="seat-select">
+            <option value="human">人类</option>
+            <option value="v3">现役神经网络 v3</option>
+            <option value="c_pvs">C-PVS 121格</option>
+            <option value="python">Python参考搜索</option>
+          </select>
+        </label>
+
+        <label class="seat-row cyan-row">
+          <span class="seat-info">
+            <strong id="label-p2-pos">后手 · 青方 P2（上方出发）</strong>
+            <small>享有同轮判和</small>
+          </span>
+          <select id="select-p2" class="seat-select">
+            <option value="human">人类</option>
+            <option value="v3" selected>现役神经网络 v3</option>
+            <option value="c_pvs">C-PVS 121格</option>
+            <option value="python">Python参考搜索</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="opt-row">
+        <label class="checkbox-label">
+          <input id="chk-book" type="checkbox" checked />
+          <span>启用 Clysto 开局库</span>
+        </label>
+        <input id="input-tester" class="text-input compact" type="text" maxlength="40" placeholder="测试者昵称（选填，用于存档）" />
+      </div>
+
+      <div class="modal-actions">
+        <button id="btn-start-game" class="primary-btn" type="button">开始新对局</button>
+      </div>
+
+      <p class="rule-note">
+        strict121 规则：进营后不可退出 · 堵营判胜 · 同轮完成判和 · 三次重复 / 240 手截断。所有测试棋谱自动保存在主机本地供复盘。
+      </p>
+
+      <details id="server-details" class="server-details">
+        <summary>本地 AI 服务器连接设置 / 生成分享链接</summary>
+        <div class="server-fields">
+          <label class="field-label">
+            <span>后端服务地址（留空表示当前域名同源；GitHub Pages 请填隧道 HTTPS 地址）</span>
+            <input id="input-api" class="text-input" type="url" placeholder="例如 https://xxxx.trycloudflare.com" />
+          </label>
+          <label class="field-label">
+            <span>访问口令（如主机未设置 --token 可留空）</span>
+            <input id="input-token" class="text-input" type="text" placeholder="选填" />
+          </label>
+          <div class="server-btn-row">
+            <button id="btn-save-server" class="secondary-btn" type="button">保存并测试连接</button>
+            <button id="btn-copy-share" class="secondary-btn" type="button">复制专家链接</button>
+          </div>
+          <div id="server-test-msg" class="server-msg"></div>
+        </div>
+      </details>
+    </div>
+  </div>
+
+  <!-- Expert Note Modal -->
+  <div id="modal-note" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="note-title">
+    <div class="modal-card compact-card">
+      <div class="modal-head">
+        <h2 id="note-title">保存复盘备注</h2>
+        <button id="btn-close-note" class="modal-x" type="button" aria-label="关闭">×</button>
+      </div>
+      <p class="note-desc">记录当前手数（第 <span id="note-ply">0</span> 手）的局面感受或 AI 问题，将自动写入主机本地棋谱存档：</p>
+      <textarea id="input-note-text" class="note-area" rows="4" maxlength="500" placeholder="例如：第 18 手 AI 错过了右侧三连跳，应该先走边路搭桥…"></textarea>
+      <div class="modal-actions">
+        <button id="btn-save-note" class="primary-btn" type="button">保存备注到本局棋谱</button>
+      </div>
+      <div id="note-status" class="server-msg"></div>
+    </div>
+  </div>
+
+  <script src="./app.js"></script>
+</body>
+</html>
