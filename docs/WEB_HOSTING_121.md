@@ -43,9 +43,9 @@ cd /Users/liuzirui/Desktop/py/chinese-checkers
   终端会输出类似 `https://xxxxxx.lhr.life` 的 HTTPS 地址。
 
 - **方式 B（更稳定，推荐长测试使用 Cloudflare Quick Tunnel）**：
-  下载安装 `cloudflared` 后执行：
+  下载安装 `cloudflared` 后执行（若本机开启了代理软件虚拟网卡，建议加上 `--protocol http2 --edge-bind-address <你的Wi-Fi局域网IP>` 绕开代理拦截，持久不掉线且无拦截页）：
   ```bash
-  cloudflared tunnel --url http://127.0.0.1:8765
+  cloudflared tunnel --protocol http2 --edge-bind-address $(ipconfig getifaddr en0) --url http://127.0.0.1:8765
   ```
   终端会输出类似 `https://xxxx-xxxx.trycloudflare.com` 的 HTTPS 地址。
 

@@ -636,6 +636,7 @@ html, body {
   max-width: 480px;
   max-height: 90dvh;
   overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
   background: var(--surface);
   border: 1.5px solid var(--border);
   border-radius: 16px;
@@ -643,6 +644,10 @@ html, body {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.modal-card > * {
+  flex-shrink: 0;
 }
 
 .modal-head {
