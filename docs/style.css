@@ -298,6 +298,10 @@ html, body {
   -webkit-touch-callout: none;
 }
 
+.think-control { display: flex; align-items: center; justify-content: center; gap: 12px; width: 100%; font-size: 13px; }
+.think-control output { font-variant-numeric: tabular-nums; }
+.think-control input { width: min(38%, 180px); height: 28px; accent-color: #147563; }
+
 .board-tip {
   margin-top: 2px;
   background: var(--surface);

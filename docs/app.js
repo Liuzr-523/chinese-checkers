@@ -113,7 +113,7 @@
     draft: {
       ai1: 'human',
       ai2: 'v3',
-      useBook: true,
+      useBook: false,
       bottomFirst: true,
       testerName: localStorage.getItem(STORAGE_TESTER) || '',
     },
@@ -1081,6 +1081,7 @@
         session_id: state.sessionId,
         path,
         auto_ai: true,
+        think_level: Number(thinkSlider.value),
         expected_ply: expectedPly,
       }),
     }, { timeoutMs: 15000, retries: 2 });
@@ -1110,6 +1111,21 @@
     }
   }
 
+  const thinkSlider = document.getElementById('think-level');
+  const durations = [2, 3.5, 5, 6.5, 7];
+  thinkSlider.value = localStorage.getItem('cc121-think-level') || '1';
+  function showThinkLevel() {
+    const level = Number(thinkSlider.value);
+    const label = level + ' 档 · ' + durations[level - 1] + ' 秒';
+    document.getElementById('think-label').textContent = label;
+    thinkSlider.setAttribute('aria-valuetext', label);
+  }
+  thinkSlider.addEventListener('input', () => {
+    showThinkLevel();
+    localStorage.setItem('cc121-think-level', thinkSlider.value);
+  });
+  showThinkLevel();
+
   async function triggerAiTurn() {
     if (!state.game || state.busy || state.animating || !state.game.need_ai) return;
     state.busy = true;
@@ -1120,7 +1136,7 @@
     try {
       const nextState = await apiFetch('/api/game/ai_step', {
         method: 'POST',
-        body: JSON.stringify({ session_id: state.sessionId }),
+        body: JSON.stringify({ session_id: state.sessionId, think_level: Number(thinkSlider.value) }),
       }, { timeoutMs: 15000, retries: 2 });
       if (nextState.ai_move && nextState.ai_move.path) {
         await animatePath(boardBefore, nextState.ai_move.path);
@@ -1182,6 +1198,7 @@
           bottom_first: state.draft.bottomFirst,
           tester_name: state.draft.testerName,
           auto_ai: true,
+        think_level: Number(thinkSlider.value),
         }),
       }, { timeoutMs: 15000, retries: 2 });
       closeSettingsModal();

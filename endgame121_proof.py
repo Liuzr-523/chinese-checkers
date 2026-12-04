@@ -4,14 +4,6 @@ from collections import Counter
 import rules121 as rules
 
 
-def best_proven(values):
-    if 1 in values:
-        return 1
-    if not values or None in values:
-        return None
-    return max(values)
-
-
 class ProofSearch:
     """逐层全宽搜索，可暂停并从同一分支继续。所有计数属于当前这条路径。"""
 
@@ -23,6 +15,7 @@ class ProofSearch:
             self.terminal_value = 0 if winner == 0 else 1 if winner == player else -1
         self.moves = [] if winner is not None else [path for _, path in rules.get_all_moves(board, player)]
         self.values = {tuple(path): None for path in self.moves}
+        self.bounds = {path: (-1, 1) for path in self.values}
         self.nodes = 0
         self.depth = 0
         self.done = not self.moves
@@ -35,8 +28,8 @@ class ProofSearch:
         key = (tuple(child), 3-player)
         self.counts[key] += 1
         try:
-            value = yield from self._solve(child, 3-player, ply+1, depth-1)
-            return None if value is None else -value
+            lower, upper = yield from self._solve(child, 3-player, ply+1, depth-1)
+            return -upper, -lower
         finally:
             self.counts[key] -= 1
             if not self.counts[key]:
@@ -48,22 +41,24 @@ class ProofSearch:
         winner, reason = rules.terminal(board, player, ply, self.counts)
         if winner is not None:
             if reason == 'max_ply':
-                return None
-            return 0 if winner == 0 else 1 if winner == player else -1
+                return -1, 1
+            score = 0 if winner == 0 else 1 if winner == player else -1
+            return score, score
         if depth == 0:
-            return None
+            return -1, 1
         legal = rules.get_all_moves(board, player)
         if not legal:
-            return 0
+            return 0, 0
         goal = rules.GOAL[player]
         legal.sort(key=lambda move: move[0] not in goal and move[1][-1] in goal, reverse=True)
-        results = []
+        lower = upper = -1
         for _, path in legal:
-            value = yield from self._after(board, player, ply, path, depth)
-            if value == 1:
-                return 1
-            results.append(value)
-        return best_proven(results)
+            low, high = yield from self._after(board, player, ply, path, depth)
+            lower = max(lower, low)
+            upper = max(upper, high)
+            if lower == 1:
+                break
+        return lower, upper
 
     def _layers(self, board, player, ply, max_depth):
         for depth in range(1, max_depth+1):
@@ -71,7 +66,10 @@ class ProofSearch:
             for move in self.moves:
                 path = tuple(move)
                 if self.values[path] is None:
-                    self.values[path] = yield from self._after(board, player, ply, path, depth)
+                    low, high = yield from self._after(board, player, ply, path, depth)
+                    self.bounds[path] = low, high
+                    if low == high:
+                        self.values[path] = low
             if all(v is not None for v in self.values.values()):
                 break
 
@@ -83,7 +81,12 @@ class ProofSearch:
                 next(self.worker)
             except StopIteration:
                 self.done = True
-        return dict(values=self.values, root=self.terminal_value if self.done and not self.moves else best_proven(self.values.values()),
+        root = self.terminal_value
+        if self.bounds:
+            low = max(bound[0] for bound in self.bounds.values())
+            high = max(bound[1] for bound in self.bounds.values())
+            root = low if low == high else None
+        return dict(values=self.values, root=root,
                     nodes=self.nodes, depth=self.depth)
 
 

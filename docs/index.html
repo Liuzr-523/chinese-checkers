@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#f4f1ea" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <title>中国跳棋 · 121格在线对弈测试</title>
-  <link rel="stylesheet" href="./style.css?v=20261204c" />
+  <link rel="stylesheet" href="./style.css?v=think5" />
 </head>
 <body>
   <div id="app" class="app">
@@ -76,6 +76,11 @@
             <g id="layer-anim"></g>
             <g id="layer-hits"></g>
           </svg>
+        </div>
+        <div class="think-control">
+          <label for="think-level">AI 思考时间 <output id="think-label">1 档 · 2 秒</output></label>
+          <input id="think-level" list="think-stops" type="range" min="1" max="5" step="1" value="1" >
+          <datalist id="think-stops"><option value="1"></option><option value="2"></option><option value="3"></option><option value="4"></option><option value="5"></option></datalist>
         </div>
         <div id="board-tip" class="board-tip">点击下方己方棋子，再点高亮绿圈落子</div>
       </section>
@@ -167,8 +172,8 @@
 
       <div class="opt-row">
         <label class="checkbox-label">
-          <input id="chk-book" type="checkbox" checked />
-          <span>启用 Clysto 开局库</span>
+          <input id="chk-book" type="checkbox" />
+          <span>快速开局（命中开局库时立即走棋）</span>
         </label>
         <input id="input-tester" class="text-input compact" type="text" maxlength="40" placeholder="测试者昵称（选填，用于存档）" />
       </div>
@@ -218,6 +223,6 @@
     </div>
   </div>
 
-  <script src="./app.js?v=20261204c"></script>
+  <script src="./app.js?v=think5"></script>
 </body>
 </html>

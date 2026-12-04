@@ -214,5 +214,5 @@ class Neural121:
         self.model=model.eval();self.simulations=simulations;self.value_scale=value_scale;self.root_safety=root_safety
         if not math.isfinite(heuristic_mix) or not 0 <= heuristic_mix <= 1: raise ValueError('invalid heuristic_mix')
         self.heuristic_mix=heuristic_mix
-    def think(self,board,player,ply=0,repetitions=None):
-        return search(self.model,board,player,ply,repetitions,self.simulations,value_scale=self.value_scale,root_safety=self.root_safety,heuristic_mix=self.heuristic_mix,fpu_mode=self.fpu_mode,policy_temperature=self.policy_temperature)
+    def think(self,board,player,ply=0,repetitions=None,*,time_limit=None):
+        return search(self.model,board,player,ply,repetitions,self.simulations if time_limit is None else 2**31-1,time_limit=time_limit,value_scale=self.value_scale,root_safety=self.root_safety,heuristic_mix=self.heuristic_mix,fpu_mode=self.fpu_mode,policy_temperature=self.policy_temperature)

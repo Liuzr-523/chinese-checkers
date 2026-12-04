@@ -87,6 +87,17 @@ class GameSession:
     lock: threading.Lock = field(default_factory=threading.Lock)
 
 
+THINK_SECONDS = (2.0, 3.5, 5.0, 6.5, 7.0)
+
+
+def think_seconds(level):
+    if level is None:
+        return None
+    if type(level) is not int or not 1 <= level <= len(THINK_SECONDS):
+        raise ValueError('思考档位须为1至5的整数')
+    return THINK_SECONDS[level-1]
+
+
 class EnginePool:
     """Lazy-loaded, thread-safe registry of read-only playing engines (never modifies champion)."""
 
@@ -123,11 +134,26 @@ class EnginePool:
             self._wrapped[key] = engine
             return engine
 
-    def think(self, engine_id, use_book, board, player, ply, repetitions):
+    def think(self, engine_id, use_book, board, player, ply, repetitions, seconds=None):
         engine = self.get(engine_id, use_book)
         with self._lock:
             t0 = time.monotonic()
-            path, info = engine.think(board.copy(), player, ply, repetitions.copy())
+            args = (board.copy(), player, ply, repetitions.copy())
+            if seconds is None:
+                path, info = engine.think(*args)
+            else:
+                path = engine.book.choose(*args) if use_book else None
+                if path is not None:
+                    info = {'book_hit': True, 'nodes': 0}
+                elif engine_id == 'v3':
+                    raw = engine.engine if use_book else engine
+                    path, info = raw.think(*args, time_limit=seconds)
+                else:
+                    from copy import copy
+                    timed = copy(engine.engine if use_book else engine)
+                    timed.seconds = seconds
+                    timed.max_depth = 62
+                    path, info = timed.think(*args)
             elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
         return path, info or {}, elapsed_ms
 
@@ -285,7 +311,8 @@ class Web121Service:
             'home': {'1': sorted(rules.HOME[1]), '2': sorted(rules.HOME[2])},
         }
 
-    def new_game(self, ai_p1='human', ai_p2='v3', use_book=True, bottom_first=True, tester_name='', auto_ai=False):
+    def new_game(self, ai_p1='human', ai_p2='v3', use_book=True, bottom_first=True, tester_name='', auto_ai=False, think_level=None):
+        think_seconds(think_level)
         if ai_p1 not in VALID_ENGINE_IDS or ai_p2 not in VALID_ENGINE_IDS:
             raise ValueError('无效的棋手类型')
         # Pre-validate selected AI engines before creating the session
@@ -316,7 +343,7 @@ class Web121Service:
             self._sessions[sid] = sess
         self._persist_session(sess)
         if auto_ai and ai_p1 != 'human':
-            return self.play_ai_step(sid)
+            return self.play_ai_step(sid, think_level)
         return self._serialize_state(sess)
 
     def get_state(self, session_id):
@@ -325,7 +352,8 @@ class Web121Service:
             sess.updated_at = time.time()
             return self._serialize_state(sess)
 
-    def play_human_move(self, session_id, path, auto_ai=False, expected_ply=None):
+    def play_human_move(self, session_id, path, auto_ai=False, expected_ply=None, think_level=None):
+        think_seconds(think_level)
         sess = self._get_session(session_id)
         if not isinstance(path, list) or len(path) < 2 or not all(type(x) is int for x in path):
             raise ValueError('走法路径格式无效')
@@ -368,9 +396,10 @@ class Web121Service:
                     return self._serialize_state(sess)
 
         # Execute immediate AI reply inside the same HTTP round-trip to halve mobile latency
-        return self.play_ai_step(session_id)
+        return self.play_ai_step(session_id, think_level)
 
-    def play_ai_step(self, session_id):
+    def play_ai_step(self, session_id, think_level=None):
+        seconds = think_seconds(think_level)
         sess = self._get_session(session_id)
         with sess.lock:
             winner, _ = sess.game.result()
@@ -387,7 +416,7 @@ class Web121Service:
             use_book = sess.use_book
 
         # Run AI search outside session lock so health/cancel/undo won't deadlock
-        path, info, elapsed_ms = self.engines.think(engine_id, use_book, board_snap, player, ply_snap, reps_snap)
+        path, info, elapsed_ms = self.engines.think(engine_id, use_book, board_snap, player, ply_snap, reps_snap, seconds)
         if not path:
             raise RuntimeError('AI 未返回有效走法')
 
@@ -408,6 +437,8 @@ class Web121Service:
                 'path': list(path),
                 'source': 'opening_book' if is_book else f'engine:{engine_id}',
                 'elapsed_ms': elapsed_ms,
+                'think_level': think_level,
+                'nodes': info.get('nodes'),
                 'timestamp': sess.updated_at,
             })
             if sess.analysis is not None:
@@ -419,6 +450,8 @@ class Web121Service:
                 'player': player,
                 'book_hit': is_book,
                 'elapsed_ms': elapsed_ms,
+                'think_level': think_level,
+                'nodes': info.get('nodes'),
             }
             return state
 
@@ -651,6 +684,7 @@ def make_handler(service, static_dir=STATIC_DIR, token=''):
                         bottom_first=body.get('bottom_first', True),
                         tester_name=body.get('tester_name', ''),
                         auto_ai=bool(body.get('auto_ai', False)),
+                        think_level=body.get('think_level'),
                     )
                     self._send_json(HTTPStatus.OK, res)
                     return
@@ -659,12 +693,13 @@ def make_handler(service, static_dir=STATIC_DIR, token=''):
                         body.get('session_id'),
                         body.get('path'),
                         auto_ai=bool(body.get('auto_ai', False)),
+                        think_level=body.get('think_level'),
                         expected_ply=body.get('expected_ply'),
                     )
                     self._send_json(HTTPStatus.OK, res)
                     return
                 if path == '/api/game/ai_step':
-                    res = service.play_ai_step(body.get('session_id'))
+                    res = service.play_ai_step(body.get('session_id'), body.get('think_level'))
                     self._send_json(HTTPStatus.OK, res)
                     return
                 if path == '/api/game/undo':

@@ -52,6 +52,13 @@ class FakeAnalysis:
 
 
 class Web121ServerTests(unittest.TestCase):
+    def test_think_level_budget_and_validation_before_move(self):
+        self.assertEqual([srv.think_seconds(n) for n in range(1, 6)], [2, 3.5, 5, 6.5, 7])
+        for invalid in (0, 6, True, '2', 2.5):
+            with self.assertRaises(ValueError):
+                srv.think_seconds(invalid)
+        self.assertIsNone(srv.think_seconds(None))
+
     def _start_server(self, token='', log_dir=None, analysis_factory=FakeAnalysis):
         fake_v3 = FakeEngine('fake-v3', book_hit=False)
         fake_c = FakeEngine('fake-c', book_hit=False)
