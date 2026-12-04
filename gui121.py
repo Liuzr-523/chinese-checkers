@@ -201,9 +201,17 @@ def candidate_badges(candidates, selected=None, layout=None):
         if rect is None:
             rect = pygame.Rect(clamp_rect.x + 10, clamp_rect.y + 8 + len(badges) * 30, 88, 25)
         value = c['wdl']
-        label = f"{c['rank']} · " + ('未估计' if value is None else f'{value[0]:.1%}')
+        label = f"{c['rank']} · " + ('未估计' if value is None else percent(value[0], c.get('proven')))
         badges.append(dict(candidate=c, rect=rect, point=point, label=label))
     return badges
+
+
+def percent(value, proven=False):
+    if not proven and value >= .9995:
+        return '>99.9%'
+    if not proven and value < .0005:
+        return '<0.1%'
+    return f'{value:.1%}'
 
 
 def board_candidate_overlays(candidates, layout=None):
@@ -402,11 +410,11 @@ def _draw_single_overlay_marker(screen, ov, shown, is_focus, ly):
     if val is None:
         pct_str = '--'
         pct_size = 11
-    elif val[0] >= 0.9995:
+    elif val[0] >= 0.9995 and shown.get('proven'):
         pct_str = '100%'
         pct_size = 10
     else:
-        pct_str = f"{val[0] * 100:.1f}"
+        pct_str = percent(val[0], shown.get("proven")).rstrip("%")
         pct_size = 11
     skin.blit_text(screen, pct_str, pct_size, txt_col, (pt[0], pt[1] - 4.5), bold=True, align='center')
     skin.blit_text(screen, f"#{shown['rank']}", 10, txt_col, (pt[0], pt[1] + 7), bold=False, align='center')
@@ -531,7 +539,7 @@ def draw_analysis_drawer(screen, analysis, visible_candidates, total_count, play
     skin.blit_text(screen, 'AI 候选分析', 16, skin.TEXT, (x0, y0), bold=True)
     pill = pygame.Rect(x0 + 102, y0 + 1, 122, 22)
     skin.draw_card(screen, pill, skin.GOLD_SOFT, border=skin.GOLD, border_width=1, radius=7)
-    skin.blit_text(screen, '实验模型 · 未校准', 12, skin.GOLD_DK, pill.center, align='center')
+    skin.blit_text(screen, '最优应对 · 已证' if analysis.text.startswith('规则已证') else '128模拟 · 续弈估计' if analysis.text.startswith('续弈估计') else '实验模型 · 未校准', 12, skin.GOLD_DK, pill.center, align='center')
 
     # Live pondering telemetry (sim count + v/s speed)
     if analysis.pondering and analysis.simulations > 0:
@@ -550,17 +558,16 @@ def draw_analysis_drawer(screen, analysis, visible_candidates, total_count, play
     status = analysis.status
     if status == 'ready' and analysis.root_probs is not None:
         p1, dr, p2 = analysis.root_probs
+        exact = analysis.text.startswith('规则已证')
         skin.draw_card(screen, box, skin.BG, radius=9)
-        skin.blit_text(screen, f"P1 胜 {p1:.1%}", 12, skin.RED_DK, (box.x + 10, box.y + 5))
-        skin.blit_text(screen, f"和 {dr:.1%}", 12, skin.TEXT_MUTED, (box.centerx, box.y + 5), align='midtop')
-        skin.blit_text(screen, f"P2 胜 {p2:.1%}", 12, skin.CYAN_DK, (box.right - 10, box.y + 5), align='topright')
+        skin.blit_text(screen, f"P1 胜 {percent(p1, exact)}", 12, skin.RED_DK, (box.x + 10, box.y + 5))
+        skin.blit_text(screen, f"和 {percent(dr, exact)}", 12, skin.TEXT_MUTED, (box.centerx, box.y + 5), align='midtop')
+        skin.blit_text(screen, f"P2 胜 {percent(p2, exact)}", 12, skin.CYAN_DK, (box.right - 10, box.y + 5), align='topright')
         bar_x, bar_y, bar_w, bar_h = box.x + 10, box.y + 26, box.w - 20, 11
-        w1 = max(2, int(bar_w * p1))
-        w2 = max(4, int(bar_w * dr))
-        w3 = max(2, bar_w - w1 - w2)
-        skin.fill_rect(screen, skin.RED, pygame.Rect(bar_x, bar_y, w1, bar_h), radius=4)
-        skin.fill_rect(screen, (176, 172, 164), pygame.Rect(bar_x + w1 + 1, bar_y, max(2, w2 - 2), bar_h))
-        skin.fill_rect(screen, skin.CYAN, pygame.Rect(bar_x + w1 + w2, bar_y, w3, bar_h), radius=4)
+        boundaries = (0, round(bar_w*p1), round(bar_w*(p1+dr)), bar_w)
+        for left,right,color in zip(boundaries,boundaries[1:],(skin.RED,(176,172,164),skin.CYAN)):
+            if right>left:
+                skin.fill_rect(screen,color,pygame.Rect(bar_x+left,bar_y,right-left,bar_h),radius=3)
     elif status == 'computing':
         skin.draw_card(screen, box, skin.INFO_SOFT, border=skin.INFO, border_width=1, radius=9)
         skin.blit_text(screen, '后台实时搜索启动中…', 13, skin.INFO, (box.x + 12, box.y + 5))
@@ -597,7 +604,7 @@ def draw_analysis_drawer(screen, analysis, visible_candidates, total_count, play
         fg = (255, 255, 255) if active else skin.TEXT_MUTED
         skin.draw_card(screen, r, bg, radius=7)
         skin.blit_text(screen, label, 12, fg, r.center, align='center')
-    skin.blit_text(screen, '按访问数排序', 12, skin.TEXT_LIGHT, (DRAWER_RECT.right - 14, frects['all'].y + 4), align='topright')
+    skin.blit_text(screen, '必胜优先 · 必败靠后' if any(c.get('proven') for c in analysis.candidates) else '按访问数排序', 12, skin.TEXT_LIGHT, (DRAWER_RECT.right - 14, frects['all'].y + 4), align='topright')
 
     # Candidate cards
     shared_ends = _shared_destinations(analysis.candidates)
@@ -637,7 +644,7 @@ def draw_analysis_drawer(screen, analysis, visible_candidates, total_count, play
 
             # Dynamic horizontal flow for move title + hop pill + shared-destination pill
             val = c['wdl']
-            wtxt = '未估计' if val is None else f"{val[0]:.1%}"
+            wtxt = '未估计' if val is None else percent(val[0], c.get("proven"))
             win_w, _ = skin.measure_text(wtxt, 18, bold=True, scale=s)
             win_left = rect.right - 12 - win_w
 
@@ -671,10 +678,10 @@ def draw_analysis_drawer(screen, analysis, visible_candidates, total_count, play
                     skin.blit_text(screen, stxt, 11, skin.GOLD_DK, spill.center, align='center')
 
             skin.blit_text(screen, wtxt, 18, skin.GREEN_DK if (is_hover or is_focus) else skin.TEXT, (rect.right - 10, rect.y + 6), bold=True, align='topright')
-            vtxt = f"访问 {format_visits(c['visits'])}"
+            vtxt = ("已证 · " if c.get("proven") else "续弈 · " if c.get("reference") else "") + f"访问 {format_visits(c['visits'])}"
             skin.blit_text(screen, vtxt, 12, skin.TEXT_MUTED, (rect.right - 10, rect.y + 29), align='topright')
 
-            wdl_str = '该招尚无有效估值' if val is None else f"胜 {val[0]:.1%} · 和 {val[1]:.1%} · 负 {val[2]:.1%}"
+            wdl_str = '该招尚无有效估值' if val is None else " · ".join(f"{name} {percent(v,c.get('proven'))}" for name,v in zip("胜和负",val))
             skin.blit_text(screen, wdl_str, 12, skin.TEXT_MUTED, (rect.x + 38, rect.y + 34))
 
             is_partial = bool(c.get('partial'))

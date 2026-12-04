@@ -1,0 +1,476 @@
+{
+  "comparisons": 80,
+  "proven": 42,
+  "cases": [
+    {
+      "group": 0,
+      "ply": 108,
+      "remaining": 3,
+      "side": 1,
+      "value": 1,
+      "legal": 8,
+      "nodes": 5000
+    },
+    {
+      "group": 0,
+      "ply": 109,
+      "remaining": 2,
+      "side": 2,
+      "value": -1,
+      "legal": 26,
+      "nodes": 78
+    },
+    {
+      "group": 0,
+      "ply": 110,
+      "remaining": 1,
+      "side": 1,
+      "value": 1,
+      "legal": 11,
+      "nodes": 5000
+    },
+    {
+      "group": 1,
+      "ply": 93,
+      "remaining": 3,
+      "side": 2,
+      "value": 1,
+      "legal": 18,
+      "nodes": 5000
+    },
+    {
+      "group": 1,
+      "ply": 94,
+      "remaining": 2,
+      "side": 1,
+      "value": -1,
+      "legal": 12,
+      "nodes": 36
+    },
+    {
+      "group": 1,
+      "ply": 95,
+      "remaining": 1,
+      "side": 2,
+      "value": 1,
+      "legal": 9,
+      "nodes": 5000
+    },
+    {
+      "group": 2,
+      "ply": 100,
+      "remaining": 3,
+      "side": 1,
+      "value": 1,
+      "legal": 8,
+      "nodes": 5000
+    },
+    {
+      "group": 2,
+      "ply": 101,
+      "remaining": 2,
+      "side": 2,
+      "value": -1,
+      "legal": 10,
+      "nodes": 30
+    },
+    {
+      "group": 2,
+      "ply": 102,
+      "remaining": 1,
+      "side": 1,
+      "value": 1,
+      "legal": 9,
+      "nodes": 5000
+    },
+    {
+      "group": 3,
+      "ply": 96,
+      "remaining": 3,
+      "side": 1,
+      "value": 1,
+      "legal": 8,
+      "nodes": 5000
+    },
+    {
+      "group": 3,
+      "ply": 97,
+      "remaining": 2,
+      "side": 2,
+      "value": -1,
+      "legal": 23,
+      "nodes": 69
+    },
+    {
+      "group": 3,
+      "ply": 98,
+      "remaining": 1,
+      "side": 1,
+      "value": 1,
+      "legal": 11,
+      "nodes": 5000
+    },
+    {
+      "group": 4,
+      "ply": 93,
+      "remaining": 3,
+      "side": 2,
+      "value": 1,
+      "legal": 8,
+      "nodes": 5000
+    },
+    {
+      "group": 4,
+      "ply": 94,
+      "remaining": 2,
+      "side": 1,
+      "value": -1,
+      "legal": 27,
+      "nodes": 81
+    },
+    {
+      "group": 4,
+      "ply": 95,
+      "remaining": 1,
+      "side": 2,
+      "value": 1,
+      "legal": 11,
+      "nodes": 5000
+    },
+    {
+      "group": 6,
+      "ply": 103,
+      "remaining": 3,
+      "side": 2,
+      "value": 1,
+      "legal": 8,
+      "nodes": 5000
+    },
+    {
+      "group": 6,
+      "ply": 104,
+      "remaining": 2,
+      "side": 1,
+      "value": -1,
+      "legal": 45,
+      "nodes": 135
+    },
+    {
+      "group": 6,
+      "ply": 105,
+      "remaining": 1,
+      "side": 2,
+      "value": 1,
+      "legal": 11,
+      "nodes": 5000
+    },
+    {
+      "group": 7,
+      "ply": 115,
+      "remaining": 3,
+      "side": 2,
+      "value": 1,
+      "legal": 18,
+      "nodes": 5000
+    },
+    {
+      "group": 7,
+      "ply": 116,
+      "remaining": 2,
+      "side": 1,
+      "value": -1,
+      "legal": 10,
+      "nodes": 30
+    },
+    {
+      "group": 7,
+      "ply": 117,
+      "remaining": 1,
+      "side": 2,
+      "value": 1,
+      "legal": 9,
+      "nodes": 5000
+    },
+    {
+      "group": 8,
+      "ply": 102,
+      "remaining": 3,
+      "side": 1,
+      "value": 1,
+      "legal": 10,
+      "nodes": 5000
+    },
+    {
+      "group": 8,
+      "ply": 103,
+      "remaining": 2,
+      "side": 2,
+      "value": -1,
+      "legal": 19,
+      "nodes": 57
+    },
+    {
+      "group": 8,
+      "ply": 104,
+      "remaining": 1,
+      "side": 1,
+      "value": 1,
+      "legal": 9,
+      "nodes": 5000
+    },
+    {
+      "group": 9,
+      "ply": 89,
+      "remaining": 3,
+      "side": 2,
+      "value": 1,
+      "legal": 10,
+      "nodes": 5000
+    },
+    {
+      "group": 9,
+      "ply": 90,
+      "remaining": 2,
+      "side": 1,
+      "value": -1,
+      "legal": 27,
+      "nodes": 81
+    },
+    {
+      "group": 9,
+      "ply": 91,
+      "remaining": 1,
+      "side": 2,
+      "value": 1,
+      "legal": 11,
+      "nodes": 5000
+    },
+    {
+      "group": 10,
+      "ply": 118,
+      "remaining": 3,
+      "side": 1,
+      "value": 1,
+      "legal": 8,
+      "nodes": 5000
+    },
+    {
+      "group": 10,
+      "ply": 119,
+      "remaining": 2,
+      "side": 2,
+      "value": -1,
+      "legal": 19,
+      "nodes": 57
+    },
+    {
+      "group": 10,
+      "ply": 120,
+      "remaining": 1,
+      "side": 1,
+      "value": 1,
+      "legal": 11,
+      "nodes": 5000
+    },
+    {
+      "group": 11,
+      "ply": 112,
+      "remaining": 3,
+      "side": 1,
+      "value": 1,
+      "legal": 8,
+      "nodes": 5000
+    },
+    {
+      "group": 11,
+      "ply": 113,
+      "remaining": 2,
+      "side": 2,
+      "value": -1,
+      "legal": 25,
+      "nodes": 75
+    },
+    {
+      "group": 11,
+      "ply": 114,
+      "remaining": 1,
+      "side": 1,
+      "value": 1,
+      "legal": 11,
+      "nodes": 5000
+    },
+    {
+      "group": 12,
+      "ply": 96,
+      "remaining": 3,
+      "side": 1,
+      "value": 1,
+      "legal": 20,
+      "nodes": 5000
+    },
+    {
+      "group": 12,
+      "ply": 97,
+      "remaining": 2,
+      "side": 2,
+      "value": -1,
+      "legal": 22,
+      "nodes": 66
+    },
+    {
+      "group": 12,
+      "ply": 98,
+      "remaining": 1,
+      "side": 1,
+      "value": 1,
+      "legal": 9,
+      "nodes": 5000
+    },
+    {
+      "group": 14,
+      "ply": 100,
+      "remaining": 3,
+      "side": 1,
+      "value": 1,
+      "legal": 8,
+      "nodes": 5000
+    },
+    {
+      "group": 14,
+      "ply": 101,
+      "remaining": 2,
+      "side": 2,
+      "value": -1,
+      "legal": 41,
+      "nodes": 123
+    },
+    {
+      "group": 14,
+      "ply": 102,
+      "remaining": 1,
+      "side": 1,
+      "value": 1,
+      "legal": 11,
+      "nodes": 5000
+    },
+    {
+      "group": 15,
+      "ply": 112,
+      "remaining": 3,
+      "side": 1,
+      "value": 1,
+      "legal": 8,
+      "nodes": 5000
+    },
+    {
+      "group": 15,
+      "ply": 113,
+      "remaining": 2,
+      "side": 2,
+      "value": -1,
+      "legal": 26,
+      "nodes": 78
+    },
+    {
+      "group": 15,
+      "ply": 114,
+      "remaining": 1,
+      "side": 1,
+      "value": 1,
+      "legal": 11,
+      "nodes": 5000
+    }
+  ],
+  "draws": [
+    {
+      "group": 0,
+      "root": 0,
+      "action": 0,
+      "reason": "equal_turn_goal_draw"
+    },
+    {
+      "group": 1,
+      "root": 0,
+      "action": 0,
+      "reason": "equal_turn_goal_draw"
+    },
+    {
+      "group": 1,
+      "root": 0,
+      "action": 0,
+      "reason": "equal_turn_goal_draw"
+    },
+    {
+      "group": 2,
+      "root": 0,
+      "action": 0,
+      "reason": "equal_turn_goal_draw"
+    },
+    {
+      "group": 2,
+      "root": 0,
+      "action": 0,
+      "reason": "equal_turn_goal_draw"
+    },
+    {
+      "group": 6,
+      "root": 0,
+      "action": 0,
+      "reason": "equal_turn_goal_draw"
+    },
+    {
+      "group": 6,
+      "root": 0,
+      "action": 0,
+      "reason": "equal_turn_goal_draw"
+    },
+    {
+      "group": 7,
+      "root": 0,
+      "action": 0,
+      "reason": "equal_turn_goal_draw"
+    },
+    {
+      "group": 7,
+      "root": 0,
+      "action": 0,
+      "reason": "equal_turn_goal_draw"
+    },
+    {
+      "group": 7,
+      "root": 0,
+      "action": 0,
+      "reason": "equal_turn_goal_draw"
+    },
+    {
+      "group": 10,
+      "root": 0,
+      "action": 0,
+      "reason": "equal_turn_goal_draw"
+    },
+    {
+      "group": 12,
+      "root": 0,
+      "action": 0,
+      "reason": "equal_turn_goal_draw"
+    },
+    {
+      "group": 12,
+      "root": 0,
+      "action": 0,
+      "reason": "equal_turn_goal_draw"
+    },
+    {
+      "group": 14,
+      "root": 0,
+      "action": 0,
+      "reason": "equal_turn_goal_draw"
+    },
+    {
+      "group": 15,
+      "root": 0,
+      "action": 0,
+      "reason": "equal_turn_goal_draw"
+    }
+  ]
+}

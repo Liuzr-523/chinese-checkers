@@ -1,4 +1,6 @@
 """独立后台WDL分析器；支持实时渐进MCTS分析，不改变棋手或冠军，不把旧标量伪装成胜率。"""
+from endgame121_calibration import PARENT_SHA, apply_reference, reference
+from endgame121_proof import ProofSearch, apply_proof, prove_moves, relevant
 from collections import Counter
 import hashlib, json, math, os, threading, time
 from pathlib import Path
@@ -32,7 +34,10 @@ def format_probabilities(probabilities, player):
 
 
 def terminal_text(game):
-    winner, reason = game.result()
+    return result_text(*game.result())
+
+
+def result_text(winner, reason):
     if winner is None:
         return None
     if reason == 'max_ply':
@@ -40,6 +45,14 @@ def terminal_text(game):
     if winner == 0:
         return '规则确定结果：和棋 100%'
     return f'规则确定结果：P{winner}胜 100%'
+
+
+def known_result(board, player, ply, repetitions):
+    import rules121 as rules
+    winner, reason = rules.terminal(board, player, ply, repetitions)
+    if winner is None and not rules.get_all_moves(board, player):
+        winner, reason = 0, 'no_legal_moves'
+    return result_text(winner, reason)
 
 
 def top_candidates(info, limit=5):
@@ -71,7 +84,10 @@ def top_candidates(info, limit=5):
 
 class ModelPredictor:
     """只在分析线程中加载自己的模型实例，绝不共享棋手模型。"""
-    def __init__(self, pointer=DEFAULT_POINTER):
+    def __init__(self, pointer=DEFAULT_POINTER, *, proofs=True, calibration=True):
+        self.calibration = calibration
+        self.calibration_parent = False
+        self.proofs = proofs
         self.pointer = Path(pointer)
         self.fingerprint = None
         self.model = None
@@ -94,17 +110,22 @@ class ModelPredictor:
         stat = path.stat()
         fingerprint = (str(path), stat.st_mtime_ns, stat.st_size, expected)
         if self.fingerprint != fingerprint:
-            if expected and hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+            actual = hashlib.sha256(path.read_bytes()).hexdigest()
+            if expected and actual != expected:
                 raise ValueError('分析模型哈希不符')
             from wdl121 import WDLNet121
             model = WDLNet121.load(path)
             model.eval()
             model.requires_grad_(False)
+            self.calibration_parent = actual == PARENT_SHA
             self.model = model
             self.fingerprint = fingerprint
         return self.model, None
 
     def __call__(self, board, player, ply, repetitions):
+        known = known_result(board,player,ply,repetitions)
+        if known is not None:
+            return known
         model, missing = self._ensure_model()
         if missing is not None:
             return missing
@@ -115,7 +136,7 @@ class ModelPredictor:
             probs = model.predict_wdl(x)[0].tolist()
         _, info = search(model, board, player, ply, repetitions, simulations=128, wdl_stats=True)
         limit = int(os.environ.get('CC121_WDL_TOP_K', '5'))
-        return dict(
+        snapshot = dict(
             text=format_probabilities(probs, player),
             p1_wdl=p1_perspective_probabilities(probs, player),
             candidates=top_candidates(info, limit),
@@ -123,8 +144,21 @@ class ModelPredictor:
             simulations=info['nodes'],
         )
 
+        ref = reference(board,player,info['root_wdl'],snapshot['candidates']) if self.calibration and self.calibration_parent and ply>=35 else None
+        if self.proofs and relevant(board, info['paths']):
+            proof = prove_moves(board, player, ply, repetitions)
+            apply_proof(snapshot, proof, info['paths'], info['visits'], info['child_wdl'],
+                        info['child_wdl_visits'], limit)
+        if ref is not None:
+            apply_reference(snapshot,ref)
+        return snapshot
+
     def stream_search(self, board, player, ply, repetitions, stop_event, on_update):
         """渐进式实时MCTS分析：持续增加模拟量并通过 on_update 推送最新候选与胜率。"""
+        known = known_result(board,player,ply,repetitions)
+        if known is not None:
+            on_update(known,False)
+            return
         model, missing = self._ensure_model()
         if missing is not None:
             on_update(missing, False)
@@ -136,6 +170,8 @@ class ModelPredictor:
 
         limit = int(os.environ.get('CC121_WDL_TOP_K', '5'))
         max_sims = int(os.environ.get('CC121_WDL_MAX_SIMS', '50000'))
+        if max_sims<1:
+            raise ValueError("分析模拟预算须为正整数")
         batch_size = 16
         started = time.monotonic()
         last_emit = 0.0
@@ -181,6 +217,9 @@ class ModelPredictor:
                 ), False)
                 return
 
+            ref = None
+            proof = None
+            proof_run = ProofSearch(board, player, ply, history) if self.proofs and relevant(board, root.children) else None
             completed = 0
             while completed < max_sims and not stop_event.is_set():
                 step_target = min(max_sims, completed + batch_size)
@@ -222,7 +261,7 @@ class ModelPredictor:
                     break
 
                 now = time.monotonic()
-                if completed >= 16 and (now - last_emit >= 0.14 or completed == max_sims or completed <= 32):
+                if now-last_emit >= 0.14 or completed in (16,32,128,max_sims):
                     last_emit = now
                     elapsed = max(1e-3, now - started)
                     visits = [child.visits for _, child in root.children]
@@ -243,14 +282,23 @@ class ModelPredictor:
                         child_wdl_visits=child_wdl_visits,
                     )
                     still_running = completed < max_sims
-                    on_update(dict(
+                    snapshot = dict(
                         text=format_probabilities(root_probs, player),
                         p1_wdl=p1_perspective_probabilities(root_probs, player),
                         candidates=top_candidates(info, limit),
                         player=player,
                         simulations=completed,
                         speed=completed / elapsed,
-                    ), still_running)
+                    )
+                    if completed==128 and self.calibration and self.calibration_parent and ply>=35:
+                        ref=reference(board,player,root_probs,snapshot["candidates"])
+                    if proof_run is not None and not proof_run.done:
+                        proof = proof_run.advance(5000 if proof is None else 256, stop_event.is_set)
+                    if proof:
+                        apply_proof(snapshot, proof, info['paths'], visits, child_wdl, child_wdl_visits, limit)
+                    if ref is not None:
+                        apply_reference(snapshot,ref)
+                    on_update(snapshot, still_running)
 
 
 class WDLAnalysis:
