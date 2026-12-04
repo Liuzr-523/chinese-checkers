@@ -17,6 +17,10 @@ class WDLNet121(Net121):
         nn.init.zeros_(self.wdl[-1].weight);nn.init.zeros_(self.wdl[-1].bias)
         self.value.requires_grad_(False)
         self.metadata=copy.deepcopy(metadata or {})
+        self.spatial_wdl = None
+        if self.metadata.get('spatial_wdl'):
+            self.spatial_wdl = nn.Linear(width*121,3,bias=False)
+            nn.init.zeros_(self.spatial_wdl.weight)
 
     @classmethod
     def from_v3(cls,model,parent_sha256=None,iteration=0):
@@ -33,7 +37,10 @@ class WDLNet121(Net121):
         cells=h[:,:,self.rows,self.cols].transpose(1,2);bias=self.bias(cells)
         logits=torch.bmm(self.src(cells),self.dst(cells).transpose(1,2))/4
         logits=logits+bias[:,:,0].unsqueeze(2)+bias[:,:,1].unsqueeze(1)
-        return logits.flatten(1),self.wdl(cells.mean(1))
+        outcome = self.wdl(cells.mean(1))
+        if self.spatial_wdl is not None:
+            outcome = outcome + self.spatial_wdl(cells.flatten(1))
+        return logits.flatten(1),outcome
 
     def predict_wdl(self,x):return self.forward_wdl(x)[1].softmax(-1)
 
