@@ -78,21 +78,112 @@ class WDLDisplayTests(unittest.TestCase):
 
     def test_one_request_per_position_animation_and_errors(self):
         executor=ManualExecutor();a=WDLAnalysis(executor=executor);g=r.Game()
-        self.assertIn('动画',a.update(g,0,True));self.assertEqual(len(executor.jobs),0)
-        a.update(g,0);a.update(g,0);self.assertEqual(len(executor.jobs),1)
+        self.assertIn('动画',a.update(g,0,True));self.assertEqual(a.status,'animating');self.assertEqual(len(executor.jobs),0)
+        a.update(g,0);self.assertEqual(a.status,'computing');a.update(g,0);self.assertEqual(len(executor.jobs),1)
         executor.jobs[0][0].set_exception(ValueError('坏模型'))
-        self.assertIn('坏模型',a.update(g,0));a.update(g,0);self.assertEqual(len(executor.jobs),1)
+        self.assertIn('坏模型',a.update(g,0));self.assertEqual(a.status,'error');a.update(g,0);self.assertEqual(len(executor.jobs),1)
+
+    def test_structured_status_for_missing_and_ready_states(self):
+        executor=ManualExecutor();a=WDLAnalysis(executor=executor);g=r.Game()
+        a.update(g,0);self.assertEqual(a.status,'computing')
+        executor.jobs[0][0].set_result('胜率模型尚未生成')
+        self.assertEqual(a.update(g,0),'胜率模型尚未生成')
+        self.assertEqual(a.status,'missing')
+        g.play(r.get_all_moves(g.board,g.player)[0][1])
+        a.update(g,1);self.assertEqual(a.status,'computing')
+        executor.jobs[1][0].set_result(dict(text='ok',p1_wdl=[0.52,0.03,0.45],candidates=[],simulations=128))
+        self.assertEqual(a.update(g,1),'ok')
+        self.assertEqual(a.status,'ready')
+        self.assertEqual(a.root_probs,[0.52,0.03,0.45])
 
     def test_terminal_rules_are_not_model_estimates_and_limit_is_not_true_draw(self):
         g=r.Game();g.ply=240
         self.assertIn('截断',terminal_text(g));self.assertNotIn('100%',terminal_text(g))
         g=r.Game();g.repetitions[(tuple(g.board),g.player)]=3
         executor=ManualExecutor();a=WDLAnalysis(executor=executor)
-        self.assertEqual(a.update(g,0),'规则确定结果：和棋 100%');self.assertEqual(len(executor.jobs),0)
+        self.assertEqual(a.update(g,0),'规则确定结果：和棋 100%');self.assertEqual(a.status,'terminal');self.assertEqual(len(executor.jobs),0)
         b=[0]*121
         for i in r.GOAL[2]:b[i]=2
         for i in range(40,50):b[i]=1
         g=r.Game(board=b,player=1)
         self.assertEqual(terminal_text(g),'规则确定结果：P2胜 100%')
+
+    def test_terminal_and_animation_update_text_property_in_sync(self):
+        executor=ManualExecutor();a=WDLAnalysis(executor=executor);g=r.Game()
+        ret_anim=a.update(g,0,animation=True)
+        self.assertEqual(a.status,'animating')
+        self.assertEqual(a.text,ret_anim)
+        self.assertIn('动画',a.text)
+        g_limit=r.Game();g_limit.ply=240
+        ret_lim=a.update(g_limit,1)
+        self.assertEqual(a.status,'terminal')
+        self.assertEqual(a.text,ret_lim)
+        self.assertIn('截断',a.text)
+        self.assertNotIn('100%',a.text)
+
+    def test_live_stream_updates_and_cancels_on_move_undo_or_pause(self):
+        import threading,time
+        events=[]
+
+        class StreamingPredictor:
+            def stream_search(self,board,player,ply,repetitions,stop_event,on_update):
+                events.append((ply,stop_event))
+                for sims in (16,48):
+                    if stop_event.is_set():
+                        return
+                    on_update(dict(
+                        text=f'实验候选·模型估计·未校准：ply={ply} sims={sims}',
+                        p1_wdl=[0.52,0.03,0.45],
+                        candidates=[dict(rank=1,path=[3,16],visits=sims,wdl=[0.52,0.03,0.45],estimated_visits=sims,partial=False)],
+                        player=player,
+                        simulations=sims,
+                        speed=200.0,
+                    ),True)
+                    stop_event.wait(0.05)
+
+        a=WDLAnalysis(predictor=StreamingPredictor(),live=True)
+        try:
+            g=r.Game()
+            a.update(g,0)
+            deadline=time.monotonic()+2.0
+            while time.monotonic()<deadline and a.simulations<48:
+                a.update(g,0)
+                time.sleep(0.01)
+            self.assertEqual(a.status,'ready')
+            self.assertEqual(a.simulations,48)
+            self.assertTrue(a.pondering)
+            first_stop=events[0][1]
+
+            # Play a move -> cancels first live search and clears old candidates immediately
+            g.play(r.get_all_moves(g.board,g.player)[0][1])
+            a.update(g,1)
+            self.assertTrue(first_stop.is_set())
+            self.assertEqual(a.candidates,[])
+            self.assertEqual(a.simulations,0)
+
+            # Wait for new position to stream in
+            deadline=time.monotonic()+2.0
+            while time.monotonic()<deadline and a.simulations<16:
+                a.update(g,1)
+                time.sleep(0.01)
+            self.assertIn('ply=1',a.text)
+            second_stop=events[-1][1]
+
+            # Pause (quiet mode) cancels active search immediately
+            a.update(g,1,paused=True)
+            self.assertTrue(second_stop.is_set())
+            self.assertFalse(a.pondering)
+
+            # Undo back to ply 0 with new generation clears old candidates and recomputes
+            g.undo()
+            a.update(g,2,paused=False)
+            self.assertEqual(a.candidates,[])
+            deadline=time.monotonic()+2.0
+            while time.monotonic()<deadline and a.simulations<16:
+                a.update(g,2,paused=False)
+                time.sleep(0.01)
+            self.assertIn('ply=0',a.text)
+        finally:
+            a.close()
 
 if __name__=='__main__':unittest.main()
