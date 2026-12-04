@@ -208,6 +208,48 @@ class Web121ServerTests(unittest.TestCase):
             self._req(base, '/api/game/undo', 'POST', {'session_id': sid}, token='secret42')
         self.assertEqual(ctx2.exception.code, 400)
 
+    def test_merged_auto_ai_idempotent_retry_and_gzip_compression(self):
+        import gzip
+        base, _, fake_v3 = self._start_server()
+
+        # 1) Static JS served with gzip when requested
+        req = Request(base + '/app.js', headers={'Accept-Encoding': 'gzip'})
+        with urlopen(req, timeout=5.0) as resp:
+            self.assertEqual(resp.headers.get('Content-Encoding'), 'gzip')
+            raw = resp.read()
+            decoded = gzip.decompress(raw).decode('utf-8')
+            self.assertLess(len(raw), len(decoded) * 0.45)
+            self.assertIn('hitTestBoardPos', decoded)
+
+        # 2) Single round-trip human move + auto_ai reply + idempotent retry
+        _, _, st = self._req(base, '/api/game/new', 'POST', {
+            'ai_p1': 'human', 'ai_p2': 'v3', 'use_book': False, 'bottom_first': True,
+        })
+        sid = st['session_id']
+        path = st['legal_moves'][next(iter(st['legal_moves']))][0]
+        _, _, st2 = self._req(base, '/api/game/move', 'POST', {
+            'session_id': sid, 'path': path, 'auto_ai': True, 'expected_ply': 0,
+        })
+        self.assertEqual(st2['ply'], 2)
+        self.assertEqual(st2['player'], 1)
+        self.assertIn('ai_move', st2)
+        self.assertEqual(len(fake_v3.calls), 1)
+
+        # Simulated retry of the exact same request must be idempotent (no duplicate move)
+        _, _, st2_retry = self._req(base, '/api/game/move', 'POST', {
+            'session_id': sid, 'path': path, 'auto_ai': True, 'expected_ply': 0,
+        })
+        self.assertEqual(st2_retry['ply'], 2)
+        self.assertEqual(len(fake_v3.calls), 1)
+
+        # 3) Human-second new_game with auto_ai=True returns AI opening move in one round-trip
+        _, _, st_sec = self._req(base, '/api/game/new', 'POST', {
+            'ai_p1': 'v3', 'ai_p2': 'human', 'use_book': False, 'bottom_first': False, 'auto_ai': True,
+        })
+        self.assertEqual(st_sec['ply'], 1)
+        self.assertEqual(st_sec['player'], 2)
+        self.assertIn('ai_move', st_sec)
+
 
 if __name__ == '__main__':
     unittest.main()

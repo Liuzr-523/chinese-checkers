@@ -8,6 +8,7 @@ Runs on the owner's Mac while serving:
 """
 import argparse
 from dataclasses import dataclass, field
+import gzip
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -284,7 +285,7 @@ class Web121Service:
             'home': {'1': sorted(rules.HOME[1]), '2': sorted(rules.HOME[2])},
         }
 
-    def new_game(self, ai_p1='human', ai_p2='v3', use_book=True, bottom_first=True, tester_name=''):
+    def new_game(self, ai_p1='human', ai_p2='v3', use_book=True, bottom_first=True, tester_name='', auto_ai=False):
         if ai_p1 not in VALID_ENGINE_IDS or ai_p2 not in VALID_ENGINE_IDS:
             raise ValueError('无效的棋手类型')
         # Pre-validate selected AI engines before creating the session
@@ -314,6 +315,8 @@ class Web121Service:
                         pass
             self._sessions[sid] = sess
         self._persist_session(sess)
+        if auto_ai and ai_p1 != 'human':
+            return self.play_ai_step(sid)
         return self._serialize_state(sess)
 
     def get_state(self, session_id):
@@ -322,35 +325,50 @@ class Web121Service:
             sess.updated_at = time.time()
             return self._serialize_state(sess)
 
-    def play_human_move(self, session_id, path):
+    def play_human_move(self, session_id, path, auto_ai=False, expected_ply=None):
         sess = self._get_session(session_id)
         if not isinstance(path, list) or len(path) < 2 or not all(type(x) is int for x in path):
             raise ValueError('走法路径格式无效')
+        ai_needed = False
         with sess.lock:
-            winner, _ = sess.game.result()
-            if winner is not None:
-                raise ValueError('当前对局已结束')
-            if sess.ai[sess.game.player] != 'human':
-                raise ValueError('当前轮到 AI 行棋，请稍候')
-            if not rules.valid_path(sess.game.board, sess.game.player, path):
-                raise ValueError('该走法不符合 strict121 规则')
-            mover = sess.game.player
-            ply_before = sess.game.ply
-            sess.game.play(path)
-            sess.last_move = list(path)
-            sess.last_source = ''
-            sess.updated_at = time.time()
-            sess.moves_log.append({
-                'ply': ply_before,
-                'player': mover,
-                'path': list(path),
-                'source': 'human',
-                'timestamp': sess.updated_at,
-            })
-            if sess.analysis is not None:
-                sess.analysis.update(sess.game, sess.generation, paused=not sess.analysis_enabled)
-            self._persist_session(sess)
-            return self._serialize_state(sess)
+            # Idempotent retry support: if client retried an already-applied move due to flaky network, return current state cleanly.
+            if expected_ply is not None and sess.game.ply > int(expected_ply):
+                state = self._serialize_state(sess)
+                if auto_ai and state['need_ai']:
+                    ai_needed = True
+                else:
+                    return state
+            else:
+                winner, _ = sess.game.result()
+                if winner is not None:
+                    raise ValueError('当前对局已结束')
+                if sess.ai[sess.game.player] != 'human':
+                    raise ValueError('当前轮到 AI 行棋，请稍候')
+                if not rules.valid_path(sess.game.board, sess.game.player, path):
+                    raise ValueError('该走法不符合 strict121 规则')
+                mover = sess.game.player
+                ply_before = sess.game.ply
+                sess.game.play(path)
+                sess.last_move = list(path)
+                sess.last_source = ''
+                sess.updated_at = time.time()
+                sess.moves_log.append({
+                    'ply': ply_before,
+                    'player': mover,
+                    'path': list(path),
+                    'source': 'human',
+                    'timestamp': sess.updated_at,
+                })
+                winner_after, _ = sess.game.result()
+                ai_needed = bool(auto_ai and winner_after is None and sess.ai[sess.game.player] != 'human')
+                if not ai_needed and sess.analysis is not None:
+                    sess.analysis.update(sess.game, sess.generation, paused=not sess.analysis_enabled)
+                self._persist_session(sess)
+                if not ai_needed:
+                    return self._serialize_state(sess)
+
+        # Execute immediate AI reply inside the same HTTP round-trip to halve mobile latency
+        return self.play_ai_step(session_id)
 
     def play_ai_step(self, session_id):
         sess = self._get_session(session_id)
@@ -525,15 +543,23 @@ def make_handler(service, static_dir=STATIC_DIR, token=''):
             self.send_header('Access-Control-Allow-Headers', 'Content-Type, X-CC121-Token')
             self.send_header('Access-Control-Allow-Private-Network', 'true')
 
-        def _send_json(self, code, payload):
-            raw = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+        def _send_body(self, code, data, content_type, cache_control='no-store'):
+            use_gzip = len(data) >= 512 and 'gzip' in (self.headers.get('Accept-Encoding') or '').lower()
+            payload = gzip.compress(data, compresslevel=5) if use_gzip else data
             self.send_response(code)
             self._send_cors()
-            self.send_header('Content-Type', 'application/json; charset=utf-8')
-            self.send_header('Cache-Control', 'no-store')
-            self.send_header('Content-Length', str(len(raw)))
+            self.send_header('Content-Type', content_type)
+            self.send_header('Cache-Control', cache_control)
+            if use_gzip:
+                self.send_header('Content-Encoding', 'gzip')
+                self.send_header('Vary', 'Accept-Encoding')
+            self.send_header('Content-Length', str(len(payload)))
             self.end_headers()
-            self.wfile.write(raw)
+            self.wfile.write(payload)
+
+        def _send_json(self, code, payload):
+            raw = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+            self._send_body(code, raw, 'application/json; charset=utf-8', cache_control='no-store')
 
         def _check_auth(self, query):
             if not required_token:
@@ -599,13 +625,11 @@ def make_handler(service, static_dir=STATIC_DIR, token=''):
                 return
             mime, _ = mimetypes.guess_type(str(target))
             data = target.read_bytes()
-            self.send_response(HTTPStatus.OK)
-            self._send_cors()
-            self.send_header('Content-Type', (mime or 'application/octet-stream') + ('; charset=utf-8' if (mime or '').startswith('text/') or mime == 'application/javascript' else ''))
-            self.send_header('Cache-Control', 'no-cache')
-            self.send_header('Content-Length', str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
+            ctype = (mime or 'application/octet-stream') + (
+                '; charset=utf-8' if (mime or '').startswith('text/') or mime == 'application/javascript' else ''
+            )
+            cache = 'no-cache' if target.name == 'index.html' else 'public, max-age=600'
+            self._send_body(HTTPStatus.OK, data, ctype, cache_control=cache)
 
         def do_POST(self):
             parsed = urlparse(self.path)
@@ -626,11 +650,17 @@ def make_handler(service, static_dir=STATIC_DIR, token=''):
                         use_book=body.get('use_book', True),
                         bottom_first=body.get('bottom_first', True),
                         tester_name=body.get('tester_name', ''),
+                        auto_ai=bool(body.get('auto_ai', False)),
                     )
                     self._send_json(HTTPStatus.OK, res)
                     return
                 if path == '/api/game/move':
-                    res = service.play_human_move(body.get('session_id'), body.get('path'))
+                    res = service.play_human_move(
+                        body.get('session_id'),
+                        body.get('path'),
+                        auto_ai=bool(body.get('auto_ai', False)),
+                        expected_ply=body.get('expected_ply'),
+                    )
                     self._send_json(HTTPStatus.OK, res)
                     return
                 if path == '/api/game/ai_step':

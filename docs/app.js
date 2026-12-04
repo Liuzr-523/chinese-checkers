@@ -101,8 +101,13 @@
     busy: false,
     animating: false,
     animBoard: null,
+    optimisticBoard: null,
+    dragSource: null,
+    dragMoved: false,
+    lastPointerPos: null,
     analysisOpen: false,
     analysis: null,
+    analysisAbort: null,
     focusedCandPathKey: null,
     pollTimer: null,
     draft: {
@@ -127,6 +132,7 @@
     connText: $('conn-text'),
     turnInfo: $('turn-info'),
     banner: $('banner'),
+    boardSvg: $('board-svg'),
     boardTip: $('board-tip'),
     layerPlate: $('layer-plate'),
     layerGrid: $('layer-grid'),
@@ -245,7 +251,7 @@
     el.banner.innerHTML = '';
   }
 
-  async function apiFetch(path, options = {}) {
+  async function apiFetch(path, options = {}, { timeoutMs = 14000, retries = 2, signal = null } = {}) {
     const base = state.apiBase;
     const url = `${base}${path}`;
     const headers = { ...(options.headers || {}) };
@@ -255,19 +261,54 @@
     if (state.token) {
       headers['X-CC121-Token'] = state.token;
     }
-    const resp = await fetch(url, { ...options, headers });
-    let data = {};
-    try {
-      data = await resp.json();
-    } catch (_) {
-      data = {};
+
+    let lastErr = null;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      if (signal && signal.aborted) {
+        const abortErr = new Error('请求已取消');
+        abortErr.aborted = true;
+        throw abortErr;
+      }
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+      const onOuterAbort = () => ctrl.abort();
+      if (signal) signal.addEventListener('abort', onOuterAbort, { once: true });
+      try {
+        const resp = await fetch(url, { ...options, headers, signal: ctrl.signal });
+        let data = {};
+        try {
+          data = await resp.json();
+        } catch (_) {
+          data = {};
+        }
+        if (!resp.ok) {
+          const err = new Error(data.error || `请求失败 (${resp.status})`);
+          err.status = resp.status;
+          // Retry transient gateway/tunnel errors (502/503/504)
+          if (resp.status >= 502 && resp.status <= 504 && attempt < retries) {
+            lastErr = err;
+            await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
+            continue;
+          }
+          throw err;
+        }
+        return data;
+      } catch (err) {
+        if (signal && signal.aborted) {
+          err.aborted = true;
+          throw err;
+        }
+        lastErr = err.name === 'AbortError' ? new Error('网络响应超时，正在重试…') : err;
+        if ((err.status && err.status >= 400 && err.status < 500) || attempt >= retries) {
+          throw lastErr;
+        }
+        await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
+      } finally {
+        clearTimeout(timer);
+        if (signal) signal.removeEventListener('abort', onOuterAbort);
+      }
     }
-    if (!resp.ok) {
-      const err = new Error(data.error || `请求失败 (${resp.status})`);
-      err.status = resp.status;
-      throw err;
-    }
-    return data;
+    throw lastErr || new Error('网络连接失败');
   }
 
   // Static board skeleton (plate + grid + holes + transparent hit targets)
@@ -325,15 +366,57 @@
         cx: x.toFixed(1), cy: y.toFixed(1), r: HOLE_R,
         fill, stroke: '#c0b6a6', 'stroke-width': 1.4,
       }));
-
-      const hit = svgEl('circle', {
-        cx: x.toFixed(1), cy: y.toFixed(1), r: HIT_R,
-        class: 'hit-cell',
-        'data-pos': s,
-      });
-      hit.addEventListener('click', () => handleCellClick(s));
-      el.layerHits.appendChild(hit);
     }
+  }
+
+  function clientToSvgCoords(clientX, clientY) {
+    const rect = el.boardSvg.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    // Account for preserveAspectRatio="xMidYMid meet" on viewBox 0 0 600 660
+    const vbW = 600;
+    const vbH = 660;
+    const scale = Math.min(rect.width / vbW, rect.height / vbH);
+    const drawnW = vbW * scale;
+    const drawnH = vbH * scale;
+    const offsetX = rect.left + (rect.width - drawnW) / 2;
+    const offsetY = rect.top + (rect.height - drawnH) / 2;
+    return [(clientX - offsetX) / scale, (clientY - offsetY) / scale];
+  }
+
+  function hitTestBoardPos(clientX, clientY, preferTargets = false) {
+    const pt = clientToSvgCoords(clientX, clientY);
+    if (!pt) return null;
+    const [sx, sy] = pt;
+    const flip = isFlipped();
+
+    // When a piece is already selected, bias hit-testing toward its legal target holes for effortless finger tapping
+    if (preferTargets && state.selected !== null && state.game && state.game.legal_moves) {
+      const legal = state.game.legal_moves[String(state.selected)] || [];
+      let bestTarget = null;
+      let bestDist = 27.0;
+      for (const path of legal) {
+        const dst = path[path.length - 1];
+        const [x, y] = posToPx(dst, flip);
+        const d = Math.hypot(sx - x, sy - y);
+        if (d < bestDist) {
+          bestDist = d;
+          bestTarget = dst;
+        }
+      }
+      if (bestTarget !== null) return bestTarget;
+    }
+
+    let best = null;
+    let bestDist = 25.0;
+    for (let s = 0; s < 121; s++) {
+      const [x, y] = posToPx(s, flip);
+      const d = Math.hypot(sx - x, sy - y);
+      if (d < bestDist) {
+        bestDist = d;
+        best = s;
+      }
+    }
+    return best;
   }
 
   function drawArrowRoute(container, path, color, { dashed = false, showNumbers = true, width = 3.8, offset = [0, 0] } = {}) {
@@ -426,7 +509,7 @@
   function renderDynamicBoard() {
     const board = state.animating && state.animBoard
       ? state.animBoard
-      : (state.game ? state.game.board : initBoard());
+      : (state.optimisticBoard || (state.game ? state.game.board : initBoard()));
 
     el.layerLastMove.innerHTML = '';
     el.layerRoutes.innerHTML = '';
@@ -736,14 +819,14 @@
         () => openNoteModal()
       );
       el.boardTip.textContent = `终局原因：${res.reason}（本局棋谱已自动保存在主机本地）`;
-    } else if (state.busy && g.need_ai) {
-      el.boardTip.textContent = `AI（${g.ai_short[String(g.player)]}）思考中…`;
+    } else if (state.busy && (g.need_ai || state.optimisticBoard)) {
+      el.boardTip.textContent = '已落子，等待本地 AI 回应…';
     } else if (state.selected !== null) {
       const cnt = (g.legal_moves[String(state.selected)] || []).length;
-      el.boardTip.textContent = `已选中棋子 ${state.selected}（${cnt} 个可达落点）· 点击绿色高亮格落子`;
+      el.boardTip.textContent = `已选中棋子 ${state.selected}（${cnt} 个可达落点）· 点击或拖到绿圈落子`;
     } else if (!g.need_ai) {
       const sideText = g.player === 1 ? (flip ? '下方红棋' : '上方红棋') : (flip ? '上方青棋' : '下方青棋');
-      el.boardTip.textContent = `轮到你走（${sideText}）：点击己方棋子，再点绿圈落子`;
+      el.boardTip.textContent = `轮到你走（${sideText}）：轻点己方棋子，再点绿圈落子`;
     }
   }
 
@@ -873,7 +956,15 @@
     }
   }
 
+  function abortAnalysisInFlight() {
+    if (state.analysisAbort) {
+      try { state.analysisAbort.abort(); } catch (_) {}
+      state.analysisAbort = null;
+    }
+  }
+
   function clearAnalysisClientState() {
+    abortAnalysisInFlight();
     state.analysis = null;
     state.focusedCandPathKey = null;
     if (state.analysisOpen) renderAnalysisDrawer();
@@ -881,6 +972,7 @@
 
   function applyGameState(newState, { rebuildSkeleton = false } = {}) {
     const prevFlip = state.game ? Boolean(state.game.bottom_first) : null;
+    state.optimisticBoard = null;
     state.game = newState;
     state.sessionId = newState.session_id;
     localStorage.setItem(STORAGE_SESSION, state.sessionId);
@@ -893,30 +985,67 @@
     renderHeaderAndControls();
   }
 
-  async function handleCellClick(pos) {
+  function handleBoardPointerDown(clientX, clientY) {
     if (!state.game || state.busy || state.animating) return;
     if (state.game.result.winner !== null || state.game.need_ai) return;
 
-    // 1) If a piece is selected and user tapped a legal destination -> execute move
+    const pos = hitTestBoardPos(clientX, clientY, true);
+    state.dragSource = null;
+    state.lastPointerPos = pos;
+    if (pos === null) {
+      if (state.selected !== null) {
+        state.selected = null;
+        renderDynamicBoard();
+        renderHeaderAndControls();
+      }
+      return;
+    }
+
+    // 1) Already selected a piece and tapped a legal destination -> move immediately!
     if (state.selected !== null) {
       const legal = state.game.legal_moves[String(state.selected)] || [];
       const chosen = legal.find((p) => p[p.length - 1] === pos);
       if (chosen) {
-        await submitHumanMove(chosen);
+        submitHumanMove(chosen);
         return;
       }
     }
 
-    // 2) Tapping own piece selects it
+    // 2) Tapped own movable piece -> select immediately on pointerdown (0ms feedback, supports both tap-tap and drag-drop!)
     if (state.game.board[pos] === state.game.player && state.game.legal_moves[String(pos)]) {
-      state.selected = (state.selected === pos) ? null : pos;
+      const wasSame = (state.selected === pos);
+      state.selected = pos;
+      state.dragSource = { pos, wasSame };
       renderDynamicBoard();
       renderHeaderAndControls();
       return;
     }
 
-    // 3) Tapping elsewhere deselects
+    // 3) Tapped empty non-target or opponent stone -> deselect
     if (state.selected !== null) {
+      state.selected = null;
+      renderDynamicBoard();
+      renderHeaderAndControls();
+    }
+  }
+
+  function handleBoardPointerUp(clientX, clientY) {
+    if (!state.dragSource) return;
+    const { pos: srcPos, wasSame } = state.dragSource;
+    state.dragSource = null;
+    if (!state.game || state.busy || state.animating) return;
+
+    const dropPos = hitTestBoardPos(clientX, clientY, true);
+    if (dropPos !== null && dropPos !== srcPos && state.selected === srcPos) {
+      const legal = state.game.legal_moves[String(srcPos)] || [];
+      const chosen = legal.find((p) => p[p.length - 1] === dropPos);
+      if (chosen) {
+        submitHumanMove(chosen);
+        return;
+      }
+    }
+    // Tapping an already-selected piece cleanly toggles it off
+    if (wasSame && dropPos === srcPos) {
       state.selected = null;
       renderDynamicBoard();
       renderHeaderAndControls();
@@ -925,35 +1054,66 @@
 
   async function submitHumanMove(path) {
     if (!state.game || state.busy || state.animating) return;
+    const boardBefore = state.game.board.slice();
+    const expectedPly = state.game.ply;
+    const movingPiece = boardBefore[path[0]];
+    const boardAfterHuman = boardBefore.slice();
+    boardAfterHuman[path[0]] = 0;
+    boardAfterHuman[path[path.length - 1]] = movingPiece;
+
     state.busy = true;
     state.selected = null;
+    state.dragSource = null;
+    stopAnalysisPolling();
     clearAnalysisClientState();
-    renderHeaderAndControls();
-    const boardBefore = state.game.board.slice();
+    hideBanner();
+
+    // Optimistic 0ms feedback: animate human move immediately while server validates & computes AI reply in ONE round-trip!
+    const animPromise = animatePath(boardBefore, path).then(() => {
+      state.optimisticBoard = boardAfterHuman;
+      renderDynamicBoard();
+      renderHeaderAndControls();
+    });
+
+    const reqPromise = apiFetch('/api/game/move', {
+      method: 'POST',
+      body: JSON.stringify({
+        session_id: state.sessionId,
+        path,
+        auto_ai: true,
+        expected_ply: expectedPly,
+      }),
+    }, { timeoutMs: 15000, retries: 2 });
+
     try {
-      const nextState = await apiFetch('/api/game/move', {
-        method: 'POST',
-        body: JSON.stringify({ session_id: state.sessionId, path }),
-      });
-      await animatePath(boardBefore, path);
+      const [, nextState] = await Promise.all([animPromise, reqPromise]);
+      state.optimisticBoard = null;
+      if (nextState.ai_move && nextState.ai_move.path) {
+        await animatePath(boardAfterHuman, nextState.ai_move.path);
+      }
       applyGameState(nextState);
       state.busy = false;
       renderHeaderAndControls();
       if (nextState.need_ai) {
         await triggerAiTurn();
       } else if (state.analysisOpen) {
-        pollAnalysisOnce();
+        startAnalysisPolling();
       }
     } catch (err) {
+      await animPromise;
+      state.optimisticBoard = null;
       state.busy = false;
-      showBanner('error', err.message || '落子失败');
+      renderDynamicBoard();
+      showBanner('error', `网络波动：${err.message}`, '重试这步', () => submitHumanMove(path));
       renderHeaderAndControls();
+      if (state.analysisOpen) startAnalysisPolling();
     }
   }
 
   async function triggerAiTurn() {
     if (!state.game || state.busy || state.animating || !state.game.need_ai) return;
     state.busy = true;
+    stopAnalysisPolling();
     clearAnalysisClientState();
     renderHeaderAndControls();
     const boardBefore = state.game.board.slice();
@@ -961,7 +1121,7 @@
       const nextState = await apiFetch('/api/game/ai_step', {
         method: 'POST',
         body: JSON.stringify({ session_id: state.sessionId }),
-      });
+      }, { timeoutMs: 15000, retries: 2 });
       if (nextState.ai_move && nextState.ai_move.path) {
         await animatePath(boardBefore, nextState.ai_move.path);
       }
@@ -971,7 +1131,7 @@
       if (nextState.need_ai) {
         setTimeout(() => triggerAiTurn(), 180);
       } else if (state.analysisOpen) {
-        pollAnalysisOnce();
+        startAnalysisPolling();
       }
     } catch (err) {
       state.busy = false;
@@ -983,26 +1143,32 @@
   async function doUndo() {
     if (!state.game || state.busy || state.animating || !state.game.can_undo) return;
     state.busy = true;
+    stopAnalysisPolling();
     clearAnalysisClientState();
     renderHeaderAndControls();
     try {
       const nextState = await apiFetch('/api/game/undo', {
         method: 'POST',
         body: JSON.stringify({ session_id: state.sessionId }),
-      });
+      }, { timeoutMs: 12000, retries: 1 });
       applyGameState(nextState);
       state.busy = false;
       renderHeaderAndControls();
-      if (state.analysisOpen) pollAnalysisOnce();
+      if (state.analysisOpen) startAnalysisPolling();
     } catch (err) {
       state.busy = false;
       showBanner('error', err.message || '悔棋失败');
       renderHeaderAndControls();
+      if (state.analysisOpen) startAnalysisPolling();
     }
   }
 
   async function startNewGameFromDraft() {
+    if (state.busy) return;
     state.busy = true;
+    el.btnStartGame.disabled = true;
+    el.btnStartGame.textContent = '正在开局…';
+    stopAnalysisPolling();
     clearAnalysisClientState();
     hideBanner();
     try {
@@ -1015,16 +1181,24 @@
           use_book: state.draft.useBook,
           bottom_first: state.draft.bottomFirst,
           tester_name: state.draft.testerName,
+          auto_ai: true,
         }),
-      });
+      }, { timeoutMs: 15000, retries: 2 });
       closeSettingsModal();
+      if (nextState.ai_move && nextState.ai_move.path) {
+        const initB = initBoard();
+        state.game = { ...nextState, board: initB };
+        renderBoardSkeleton();
+        renderDynamicBoard();
+        await animatePath(initB, nextState.ai_move.path);
+      }
       applyGameState(nextState, { rebuildSkeleton: true });
       state.busy = false;
       renderHeaderAndControls();
       if (nextState.need_ai) {
         await triggerAiTurn();
       } else if (state.analysisOpen) {
-        pollAnalysisOnce();
+        startAnalysisPolling();
       }
     } catch (err) {
       state.busy = false;
@@ -1032,15 +1206,28 @@
       el.serverTestMsg.textContent = err.message || '创建对局失败';
       el.serverDetails.open = true;
       showBanner('error', `无法开始对局：${err.message}`);
+    } finally {
+      el.btnStartGame.disabled = false;
+      el.btnStartGame.textContent = '开始新对局';
     }
   }
 
   async function pollAnalysisOnce() {
     if (!state.connected || !state.sessionId || !state.analysisOpen) return;
-    if (document.hidden || state.animating) return;
+    if (document.hidden || state.animating || state.busy) {
+      scheduleNextAnalysisPoll();
+      return;
+    }
+    abortAnalysisInFlight();
+    const ctrl = new AbortController();
+    state.analysisAbort = ctrl;
     try {
-      const snap = await apiFetch(`/api/game/analysis?session_id=${encodeURIComponent(state.sessionId)}&enabled=1`);
-      if (!state.analysisOpen) return;
+      const snap = await apiFetch(
+        `/api/game/analysis?session_id=${encodeURIComponent(state.sessionId)}&enabled=1`,
+        {},
+        { timeoutMs: 10000, retries: 0, signal: ctrl.signal }
+      );
+      if (!state.analysisOpen || ctrl.signal.aborted) return;
       if (state.game && (snap.generation !== state.game.generation || snap.ply !== state.game.ply)) {
         return;
       }
@@ -1051,21 +1238,34 @@
       renderDynamicBoard();
       renderAnalysisDrawer();
     } catch (_) {
-      // Transient polling errors don't interrupt gameplay
+      // Transient polling errors never interrupt gameplay
+    } finally {
+      if (state.analysisAbort === ctrl) state.analysisAbort = null;
+      if (state.analysisOpen && !state.busy) scheduleNextAnalysisPoll();
     }
+  }
+
+  function scheduleNextAnalysisPoll() {
+    if (state.pollTimer) clearTimeout(state.pollTimer);
+    if (!state.analysisOpen) return;
+    // Strict serialized polling (1.1s after previous response completes) so slow mobile networks never pile up requests!
+    state.pollTimer = setTimeout(() => {
+      state.pollTimer = null;
+      pollAnalysisOnce();
+    }, 1100);
   }
 
   function startAnalysisPolling() {
     stopAnalysisPolling();
     pollAnalysisOnce();
-    state.pollTimer = setInterval(pollAnalysisOnce, 450);
   }
 
   function stopAnalysisPolling() {
     if (state.pollTimer) {
-      clearInterval(state.pollTimer);
+      clearTimeout(state.pollTimer);
       state.pollTimer = null;
     }
+    abortAnalysisInFlight();
   }
 
   async function setAnalysisOpen(open) {
@@ -1194,6 +1394,39 @@
       );
       return false;
     }
+  }
+
+  // Unified board pointer/touch handlers (immune to Huawei/WeChat SVG click swallowing)
+  if (window.PointerEvent) {
+    el.boardSvg.addEventListener('pointerdown', (e) => {
+      if (e.button && e.button !== 0) return;
+      e.preventDefault();
+      handleBoardPointerDown(e.clientX, e.clientY);
+    });
+    el.boardSvg.addEventListener('pointerup', (e) => {
+      handleBoardPointerUp(e.clientX, e.clientY);
+    });
+    el.boardSvg.addEventListener('pointercancel', () => {
+      state.dragSource = null;
+    });
+  } else {
+    el.boardSvg.addEventListener('touchstart', (e) => {
+      if (!e.touches.length) return;
+      e.preventDefault();
+      const t = e.touches[0];
+      handleBoardPointerDown(t.clientX, t.clientY);
+    }, { passive: false });
+    el.boardSvg.addEventListener('touchend', (e) => {
+      if (!e.changedTouches.length) return;
+      const t = e.changedTouches[0];
+      handleBoardPointerUp(t.clientX, t.clientY);
+    });
+    el.boardSvg.addEventListener('mousedown', (e) => {
+      handleBoardPointerDown(e.clientX, e.clientY);
+    });
+    el.boardSvg.addEventListener('mouseup', (e) => {
+      handleBoardPointerUp(e.clientX, e.clientY);
+    });
   }
 
   // Event bindings
