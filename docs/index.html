@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#f4f1ea" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <title>中国跳棋 · 121格在线对弈测试</title>
-  <link rel="stylesheet" href="./style.css?v=submit1" />
+  <link rel="stylesheet" href="./style.css?v=auto2" />
 </head>
 <body>
   <div id="app" class="app">
@@ -123,7 +123,7 @@
       <button id="btn-undo" class="action-btn" type="button" disabled>悔棋</button>
       <button id="btn-new" class="action-btn" type="button">新对局</button>
       <button id="btn-toggle-analysis" class="action-btn toggle-btn" type="button">AI 分析</button>
-      <button id="btn-note" class="action-btn submit-entry-btn" type="button">提交棋谱</button>
+      <button id="btn-note" class="action-btn submit-entry-btn" type="button">棋谱归档</button>
     </footer>
   </div>
 
@@ -183,7 +183,7 @@
       </div>
 
       <p class="rule-note">
-        strict121 规则：进营后不可退出 · 堵营判胜 · 同轮完成判和 · 三次重复 / 240 手截断。所有测试棋谱自动保存在主机本地供复盘。
+        strict121 规则：进营后不可退出 · 堵营判胜 · 同轮完成判和 · 三次重复 / 240 手截断。每局分出胜负后将自动重放校验、标注胜负关系并附带胜率预测曲线归档至主机本地文件夹。
       </p>
 
       <details id="server-details" class="server-details">
@@ -207,78 +207,95 @@
     </div>
   </div>
 
-  <!-- Expert Game Submission & Archive Modal -->
+  <!-- Auto-Archived Game & Winrate Curve Modal -->
   <div id="modal-note" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="note-title">
     <div class="modal-card submit-card">
       <div class="modal-head">
-        <h2 id="note-title">提交专家棋谱</h2>
+        <h2 id="note-title">自动棋谱归档与胜率曲线</h2>
         <button id="btn-close-note" class="modal-x" type="button" aria-label="关闭">×</button>
       </div>
 
       <div class="tab-bar">
-        <button id="tab-submit-game" class="tab-btn active" type="button">提交本局</button>
-        <button id="tab-submissions-list" class="tab-btn" type="button">已提交棋谱库 <span id="tab-sub-count" class="tab-badge">0</span></button>
+        <button id="tab-submit-game" class="tab-btn active" type="button">本局状态与曲线</button>
+        <button id="tab-submissions-list" class="tab-btn" type="button">已归档棋谱库 <span id="tab-sub-count" class="tab-badge">0</span></button>
       </div>
 
       <div id="panel-submit-game" class="tab-panel">
         <div id="submit-summary-box" class="submit-summary-box">
           <div class="submit-summary-head">
-            <span id="submit-tier-badge" class="tier-badge">普通对局</span>
+            <span id="submit-tier-badge" class="tier-badge">对局进行中</span>
             <span id="submit-ply-meta" class="submit-ply-meta">第 <span id="note-ply">0</span> 手</span>
           </div>
           <div id="submit-summary-desc" class="submit-summary-desc">
-            服务端将从初始局面完整重放校验 strict121 走法后归档；人类击败现役 v3 的真实终局会自动归入重点专家库，供未来学习训练。
+            分出胜负（或真实终局和棋）后，服务端将自动完成 strict121 重放校验、按开局设置自动标注是否玩家战胜 AI，并附带全盘胜率预测曲线直接存入本地文件夹。
           </div>
           <div id="submit-audit-chips" class="audit-chips"></div>
         </div>
 
-        <label class="field-label">
-          <span>专家 / 测试者昵称（选填）</span>
-          <input id="input-submit-tester" class="text-input" type="text" maxlength="40" placeholder="例如：跳棋专家A" />
-        </label>
+        <div id="current-curve-box" class="curve-box hidden"></div>
 
-        <label class="field-label">
-          <span>复盘备注 / 关键招法说明（选填）</span>
-          <textarea id="input-note-text" class="note-area" rows="3" maxlength="500" placeholder="例如：第 24 手通过右侧搭桥三连跳破局，AI 应对偏慢…"></textarea>
-        </label>
+        <details id="optional-note-details" class="optional-note-details">
+          <summary>选填：补充测试者昵称、复盘心得或手动快照</summary>
+          <div class="optional-note-body">
+            <label class="field-label">
+              <span>专家 / 测试者昵称（选填）</span>
+              <input id="input-submit-tester" class="text-input" type="text" maxlength="40" placeholder="例如：跳棋专家A" />
+            </label>
 
-        <div class="submit-action-row">
-          <button id="btn-submit-record" class="primary-btn" type="button">提交本局棋谱</button>
-          <button id="btn-save-note" class="secondary-btn" type="button">仅记备注</button>
-        </div>
+            <label class="field-label">
+              <span>复盘备注 / 关键招法说明（选填）</span>
+              <textarea id="input-note-text" class="note-area" rows="2" maxlength="500" placeholder="例如：第 24 手右侧三连跳破局，AI 应对偏慢…"></textarea>
+            </label>
+
+            <div class="submit-action-row">
+              <button id="btn-submit-record" class="primary-btn" type="button">保存备注到归档</button>
+              <button id="btn-save-note" class="secondary-btn" type="button">仅记流水备注</button>
+            </div>
+          </div>
+        </details>
         <div id="note-status" class="server-msg"></div>
       </div>
 
       <div id="panel-submissions-list" class="tab-panel hidden">
-        <div class="archive-stats">
+        <div class="archive-stats archive-stats-3">
           <div class="stat-pill priority">
-            <span>重点·人类胜 v3</span>
+            <span>人类胜 v3</span>
             <strong id="stat-beat-v3">0</strong>
           </div>
+          <div class="stat-pill ai-win">
+            <span>人类胜 AI</span>
+            <strong id="stat-beat-ai">0</strong>
+          </div>
           <div class="stat-pill">
-            <span>全部已提交</span>
+            <span>全部归档</span>
             <strong id="stat-total-sub">0</strong>
           </div>
         </div>
 
+        <div id="archive-dir-hint" class="archive-dir-hint">归档目录：logs/expert_submissions/</div>
+
         <div class="archive-toolbar">
           <div class="filter-group">
-            <button id="filter-beat-v3" class="chip-btn active" type="button">仅看人类胜 v3</button>
-            <button id="filter-all-sub" class="chip-btn" type="button">全部棋谱</button>
+            <button id="filter-beat-v3" class="chip-btn active" type="button">人类胜 v3</button>
+            <button id="filter-beat-ai" class="chip-btn" type="button">人类胜 AI</button>
+            <button id="filter-all-sub" class="chip-btn" type="button">全部</button>
           </div>
           <div class="export-group">
             <button id="btn-export-beat-v3" class="mini-export-btn priority" type="button">导出胜 v3</button>
+            <button id="btn-export-beat-ai" class="mini-export-btn" type="button">导出胜 AI</button>
             <button id="btn-export-all" class="mini-export-btn" type="button">导出全部</button>
           </div>
         </div>
 
+        <div id="archive-detail-box" class="curve-box hidden"></div>
+
         <div id="submissions-list" class="submissions-list">
-          <div class="empty-tip">暂无已提交棋谱</div>
+          <div class="empty-tip">暂无已归档棋谱（对局分出胜负后将自动入库）</div>
         </div>
       </div>
     </div>
   </div>
 
-  <script src="./app.js?v=submit1"></script>
+  <script src="./app.js?v=auto2"></script>
 </body>
 </html>

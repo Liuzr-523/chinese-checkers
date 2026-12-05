@@ -111,7 +111,8 @@
     focusedCandPathKey: null,
     pollTimer: null,
     submitFilter: 'human_beat_v3',
-    autoPromptedWinKey: '',
+    selectedArchiveId: '',
+    archiveDetailCache: {},
     draft: {
       ai1: 'human',
       ai2: 'v3',
@@ -196,6 +197,8 @@
     submitTierBadge: $('submit-tier-badge'),
     submitSummaryDesc: $('submit-summary-desc'),
     submitAuditChips: $('submit-audit-chips'),
+    currentCurveBox: $('current-curve-box'),
+    optionalNoteDetails: $('optional-note-details'),
     notePly: $('note-ply'),
     inputSubmitTester: $('input-submit-tester'),
     inputNoteText: $('input-note-text'),
@@ -203,11 +206,16 @@
     btnSaveNote: $('btn-save-note'),
     noteStatus: $('note-status'),
     statBeatV3: $('stat-beat-v3'),
+    statBeatAi: $('stat-beat-ai'),
     statTotalSub: $('stat-total-sub'),
+    archiveDirHint: $('archive-dir-hint'),
     filterBeatV3: $('filter-beat-v3'),
+    filterBeatAi: $('filter-beat-ai'),
     filterAllSub: $('filter-all-sub'),
     btnExportBeatV3: $('btn-export-beat-v3'),
+    btnExportBeatAi: $('btn-export-beat-ai'),
     btnExportAll: $('btn-export-all'),
+    archiveDetailBox: $('archive-detail-box'),
     submissionsList: $('submissions-list'),
   };
 
@@ -828,10 +836,13 @@
 
     const tf = g.training_flags || {};
     const beatV3 = Boolean(tf.human_beat_v3);
+    const beatAi = Boolean(tf.human_beat_ai);
     el.btnUndo.disabled = state.busy || state.animating || !g.can_undo;
     el.btnNote.disabled = !state.sessionId;
-    el.btnNote.classList.toggle('highlight-win', beatV3 && !tf.already_submitted);
-    el.btnNote.textContent = tf.already_submitted ? '已提交' : (beatV3 ? '提交胜局' : '提交棋谱');
+    el.btnNote.classList.toggle('highlight-win', beatV3 || beatAi);
+    el.btnNote.textContent = tf.already_submitted
+      ? (beatV3 ? '已存·胜v3' : (beatAi ? '已存·胜AI' : '已自动归档'))
+      : '棋谱归档';
     el.btnToggleAnalysis.classList.toggle('active', state.analysisOpen);
     el.btnToggleAnalysis.textContent = state.analysisOpen ? '收起分析' : 'AI 分析';
 
@@ -840,25 +851,40 @@
         showBanner(
           'done',
           tf.already_submitted
-            ? '精彩胜利！本局击败现役 v3 的棋谱已归入重点专家库'
-            : '精彩胜利！你击败了现役神经网络 v3 — 欢迎提交为重点专家棋谱',
-          tf.already_submitted ? '查看棋谱库' : '立即提交棋谱',
-          () => openNoteModal({ tab: tf.already_submitted ? 'list' : 'submit' })
+            ? '精彩胜利！本局击败现役 v3 的棋谱与胜率预测曲线已自动归入重点文件夹'
+            : '精彩胜利！你击败了现役神经网络 v3',
+          '查看胜率曲线',
+          () => openNoteModal({ tab: 'submit' })
         );
-        const promptKey = `${g.session_id}:${g.ply}:${g.generation}`;
-        if (!tf.already_submitted && state.autoPromptedWinKey !== promptKey && !state.animating) {
-          state.autoPromptedWinKey = promptKey;
-          setTimeout(() => openNoteModal({ tab: 'submit' }), 350);
-        }
+      } else if (beatAi) {
+        showBanner(
+          'done',
+          tf.already_submitted
+            ? '精彩胜利！本局击败 AI 的棋谱与胜率预测曲线已自动归档至本地文件夹'
+            : '精彩胜利！你击败了 AI 对手',
+          '查看胜率曲线',
+          () => openNoteModal({ tab: 'submit' })
+        );
+      } else if (res.truncated) {
+        showBanner(
+          'warn',
+          '达到 240 手截断（非真实胜负，未自动入专家库，流水已留存）',
+          '查看归档',
+          () => openNoteModal({ tab: 'submit' })
+        );
       } else {
         showBanner(
-          res.truncated ? 'warn' : 'done',
-          res.text || `对局结束（${res.reason}）`,
-          '提交本局棋谱',
+          'done',
+          tf.already_submitted
+            ? `${res.text || '对局结束'} · 棋谱与胜率预测曲线已自动归档`
+            : (res.text || `对局结束（${res.reason}）`),
+          '查看胜率曲线',
           () => openNoteModal({ tab: 'submit' })
         );
       }
-      el.boardTip.textContent = `终局原因：${res.reason}（点击右下角可正式提交棋谱供训练复盘）`;
+      el.boardTip.textContent = tf.already_submitted
+        ? `终局原因：${res.reason}（已自动重放校验并归档，点右下角查看胜率曲线）`
+        : `终局原因：${res.reason}`;
     } else if (state.busy && (g.need_ai || state.optimisticBoard)) {
       el.boardTip.textContent = '已落子，等待本地 AI 回应…';
     } else if (state.selected !== null) {
@@ -1399,44 +1425,186 @@
     }
   }
 
+  function renderWinrateCurveHTML(detail) {
+    const curve = (detail && detail.winrate_curve) || [];
+    const highlights = (detail && detail.training_highlights) || {};
+    const meta = (detail && detail.winrate_curve_meta) || {};
+    const labels = (detail && detail.labels) || {};
+    if (!curve.length) {
+      return '<div class="empty-tip">本局暂无胜率曲线数据</div>';
+    }
+    const useHuman = labels.human_side === 1 || labels.human_side === 2;
+    const perspTitle = useHuman ? `人类（P${labels.human_side}）视角` : '先手（P1）视角';
+    const maxPly = Math.max(1, curve[curve.length - 1].ply || (curve.length - 1));
+
+    const W = 360;
+    const H = 148;
+    const padL = 34;
+    const padR = 12;
+    const padT = 14;
+    const padB = 22;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const toX = (ply) => padL + (ply / maxPly) * plotW;
+    const toY = (val) => padT + (1 - Math.max(0, Math.min(1, val))) * plotH;
+
+    const wdlPts = [];
+    const v3Pts = [];
+    for (const pt of curve) {
+      const wVal = useHuman ? pt.expected_score_human : pt.expected_score_p1;
+      const vVal = useHuman ? pt.v3_score_human : pt.v3_score_p1;
+      if (wVal !== null && wVal !== undefined) wdlPts.push(`${toX(pt.ply).toFixed(1)},${toY(wVal).toFixed(1)}`);
+      if (vVal !== null && vVal !== undefined) v3Pts.push(`${toX(pt.ply).toFixed(1)},${toY(vVal).toFixed(1)}`);
+    }
+
+    const turningDots = (highlights.turning_points || []).slice(0, 3).map((tp) => {
+      const pt = curve[tp.ply];
+      if (!pt) return '';
+      const val = useHuman
+        ? (pt.expected_score_human ?? pt.v3_score_human)
+        : (pt.expected_score_p1 ?? pt.v3_score_p1);
+      if (val === null || val === undefined) return '';
+      return `<circle cx="${toX(pt.ply).toFixed(1)}" cy="${toY(val).toFixed(1)}" r="3.4" fill="#cc4844" stroke="#ffffff" stroke-width="1.2"></circle>`;
+    }).join('');
+
+    const midPly = Math.round(maxPly / 2);
+    const svg = `
+      <svg class="curve-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="全盘胜率预测曲线">
+        <line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT}" stroke="#e6dfd2" stroke-width="1" />
+        <line x1="${padL}" y1="${toY(0.5).toFixed(1)}" x2="${W - padR}" y2="${toY(0.5).toFixed(1)}" stroke="#c9bfa9" stroke-width="1" stroke-dasharray="4 3" />
+        <line x1="${padL}" y1="${H - padB}" x2="${W - padR}" y2="${H - padB}" stroke="#d6cfc0" stroke-width="1" />
+        <text x="4" y="${padT + 4}" font-size="9" fill="#6f6a60">100%</text>
+        <text x="8" y="${(toY(0.5) + 3).toFixed(1)}" font-size="9" fill="#6f6a60">50%</text>
+        <text x="14" y="${H - padB + 3}" font-size="9" fill="#6f6a60">0%</text>
+        <text x="${padL}" y="${H - 6}" font-size="9" fill="#6f6a60">0手</text>
+        <text x="${toX(midPly).toFixed(1)}" y="${H - 6}" text-anchor="middle" font-size="9" fill="#6f6a60">${midPly}手</text>
+        <text x="${W - padR}" y="${H - 6}" text-anchor="end" font-size="9" fill="#6f6a60">${maxPly}手</text>
+        ${v3Pts.length >= 2 ? `<polyline fill="none" stroke="#d6842c" stroke-width="1.8" stroke-dasharray="4 2.5" points="${v3Pts.join(' ')}" />` : ''}
+        ${wdlPts.length >= 2 ? `<polyline fill="none" stroke="#1c9468" stroke-width="2.3" points="${wdlPts.join(' ')}" />` : ''}
+        ${turningDots}
+      </svg>
+    `;
+
+    const metrics = [];
+    if (detail.human_beat_v3) metrics.push('自动标注：玩家战胜现役 v3');
+    else if (detail.human_beat_ai) metrics.push(`自动标注：玩家战胜 ${escapeHtml(detail.ai_engine || 'AI')}`);
+    else if (detail.ai_beat_human) metrics.push(`自动标注：${escapeHtml(detail.ai_engine || 'AI')} 战胜玩家`);
+    else if (detail.human_drew_ai) metrics.push('自动标注：人机真和棋');
+    if (highlights.book_plies !== undefined) metrics.push(`开局库 ${highlights.book_plies} 手`);
+    if (highlights.human_comeback_margin && highlights.human_comeback_margin > 0.05) {
+      metrics.push(`低谷逆转 +${(highlights.human_comeback_margin * 100).toFixed(1)}%`);
+    }
+    if (highlights.wdl_brier_p1 !== null && highlights.wdl_brier_p1 !== undefined) {
+      metrics.push(`WDL误差(Brier) ${Number(highlights.wdl_brier_p1).toFixed(3)}`);
+    }
+    if (highlights.v3_value_mse_p1 !== null && highlights.v3_value_mse_p1 !== undefined) {
+      metrics.push(`v3价值误差(MSE) ${Number(highlights.v3_value_mse_p1).toFixed(3)}`);
+    }
+
+    const lines = [];
+    const surprises = highlights.human_surprise_moves || [];
+    if (surprises.length) {
+      const s0 = surprises[0];
+      lines.push(`人类意外好手：第 ${s0.ply + 1} 手（v3 先验仅排第 ${s0.played_move_v3_rank}，胜率 +${(s0.delta_human * 100).toFixed(1)}%）`);
+    }
+    const tps = highlights.turning_points || [];
+    if (tps.length) {
+      const tp0 = tps[0];
+      const delta = useHuman && tp0.delta_human !== null ? tp0.delta_human : tp0.delta_p1;
+      const sign = delta >= 0 ? '+' : '';
+      const who = tp0.mover_source === 'human' ? '人类' : (tp0.mover_source === 'opening_book' ? '开局库' : 'AI');
+      lines.push(`最大转折点：第 ${tp0.ply + 1} 手（${who}），胜率变化 ${sign}${(delta * 100).toFixed(1)}%`);
+    }
+
+    const subdir = detail.archive_subdir || 'all';
+    return `
+      <div class="curve-head">
+        <span>胜率预测曲线（${perspTitle}）</span>
+        <span class="submit-ply-meta">归档：${escapeHtml(subdir)}/</span>
+      </div>
+      <div class="curve-legend">
+        <span><i class="legend-line wdl"></i>WDL 实验模型预测</span>
+        <span><i class="legend-line v3"></i>现役 v3 价值头</span>
+        <span><i class="legend-dot"></i>关键转折点</span>
+      </div>
+      ${svg}
+      <div class="curve-metrics">${metrics.map((m) => `<span class="curve-metric-chip">${m}</span>`).join('')}</div>
+      ${lines.length ? `<div class="curve-highlights">${lines.map((l) => `<div>• ${escapeHtml(l)}</div>`).join('')}</div>` : ''}
+      <div class="curve-note">${escapeHtml(meta.wdl_disclaimer || '胜率曲线为实验模型估计，不替代真实终局标签。')}</div>
+    `;
+  }
+
+  async function loadSubmissionDetailInto(subId, container) {
+    if (!subId || !container) return;
+    container.classList.remove('hidden');
+    if (state.archiveDetailCache[subId]) {
+      container.innerHTML = renderWinrateCurveHTML(state.archiveDetailCache[subId]);
+      return;
+    }
+    container.innerHTML = '<div class="empty-tip">正在加载胜率预测曲线与训练诊断…</div>';
+    try {
+      const detail = await apiFetch(`/api/submissions/detail?id=${encodeURIComponent(subId)}`);
+      state.archiveDetailCache[subId] = detail;
+      container.innerHTML = renderWinrateCurveHTML(detail);
+    } catch (err) {
+      container.innerHTML = `<div class="empty-tip">曲线加载失败：${escapeHtml(err.message)}</div>`;
+    }
+  }
+
   function renderSubmitSummary() {
     const g = state.game;
     const tf = (g && g.training_flags) || {};
     const ply = g ? g.ply : 0;
     const beatV3 = Boolean(tf.human_beat_v3);
+    const beatAi = Boolean(tf.human_beat_ai);
     el.notePly.textContent = String(ply);
-    el.submitSummaryBox.className = `submit-summary-box${beatV3 ? ' priority' : ''}`;
-    el.submitTierBadge.className = `tier-badge${beatV3 ? ' priority' : ''}`;
+    el.submitSummaryBox.className = `submit-summary-box${(beatV3 || beatAi) ? ' priority' : ''}`;
+    el.submitTierBadge.className = `tier-badge${(beatV3 || beatAi) ? ' priority' : ''}`;
 
     if (beatV3) {
-      el.submitTierBadge.textContent = '重点收录 · 人类战胜现役 v3';
-      el.submitSummaryDesc.textContent = '恭喜击败现役神经网络 v3！提交后将做 strict121 完整重放校验，并优先归入 human_beat_v3 重点专家棋谱库供未来学习训练。';
+      el.submitTierBadge.textContent = tf.already_submitted ? '已自动归档 · 玩家胜现役 v3' : '重点 · 玩家胜现役 v3';
+      el.submitSummaryDesc.textContent = '已按开局设置自动标注「玩家战胜现役 v3」，完成 strict121 重放校验与全盘胜率预测曲线计算，并存入 logs/expert_submissions/human_beat_v3/。';
+    } else if (beatAi) {
+      el.submitTierBadge.textContent = tf.already_submitted ? `已自动归档 · 玩家胜 ${tf.ai_engine}` : `玩家胜 ${tf.ai_engine}`;
+      el.submitSummaryDesc.textContent = `已自动标注「玩家战胜 ${tf.ai_engine}」并附带胜率预测曲线存入 logs/expert_submissions/human_beat_other_ai/。`;
     } else if (g && g.result && g.result.winner !== null) {
-      el.submitTierBadge.textContent = g.result.truncated ? '限步截断对局' : '真实终局对局';
-      el.submitSummaryDesc.textContent = '服务端将重放校验完整走法后归档；若想收集重点专家棋谱，欢迎挑战击败现役神经网络 v3！';
+      el.submitTierBadge.textContent = g.result.truncated
+        ? '限步截断（未自动入专家库）'
+        : (tf.already_submitted ? '已自动归档 · 真实终局' : '真实终局对局');
+      el.submitSummaryDesc.textContent = g.result.truncated
+        ? '达到 240 手限步截断，严格不作为真实胜负自动入库（原始流水已留存）；如需保存当前局面可在下方手动快照。'
+        : '终局瞬间已自动完成 strict121 重放校验、胜负关系自动标注与胜率预测曲线计算，并存入本地归档文件夹。';
     } else {
-      el.submitTierBadge.textContent = '进行中对局';
-      el.submitSummaryDesc.textContent = '当前对局尚未结束：你现在就可以提交已走出的局面，或下完终局后再提交完整专家棋谱。';
+      el.submitTierBadge.textContent = '进行中 · 终局自动归档';
+      el.submitSummaryDesc.textContent = '无需手动提交：对局一旦分出胜负（或真实和棋），系统会立即自动校验、按开局设置标注玩家/AI 胜负并计算胜率预测曲线存入本地文件夹。';
     }
 
     const chips = [];
     if (g) {
       chips.push({ text: `${g.ai_short['1']} vs ${g.ai_short['2']}`, clean: false });
+      if (tf.human_side) chips.push({ text: tf.human_side === 1 ? '人类先手' : '人类后手', clean: false });
       chips.push({ text: tf.undo_count === 0 ? '无悔棋' : `悔棋 ${tf.undo_count} 次`, clean: tf.undo_count === 0 });
       chips.push({ text: tf.analysis_used ? '曾开 AI 分析' : '盲测未开分析', clean: !tf.analysis_used });
       chips.push({ text: g.use_book ? '开局库：开' : '开局库：关', clean: false });
       if (tf.already_submitted) {
-        chips.push({ text: `已提交 ${tf.submitted_id}`, clean: true });
+        chips.push({ text: `${tf.auto_archived ? '自动归档' : '手动快照'} · ${tf.submitted_id}`, clean: true });
       }
     }
     el.submitAuditChips.innerHTML = chips
       .map((c) => `<span class="audit-chip${c.clean ? ' clean' : ''}">${c.text}</span>`)
       .join('');
 
+    if (tf.already_submitted && tf.submitted_id) {
+      loadSubmissionDetailInto(tf.submitted_id, el.currentCurveBox);
+    } else {
+      el.currentCurveBox.classList.add('hidden');
+      el.currentCurveBox.innerHTML = '';
+    }
+
     el.btnSubmitRecord.disabled = !g || ply <= 0;
     el.btnSubmitRecord.textContent = tf.already_submitted
-      ? '更新已提交棋谱备注'
-      : (beatV3 ? '提交为重点专家棋谱（胜 v3）' : '提交本局棋谱（校验入库）');
+      ? '补充保存备注到归档'
+      : '手动保存当前局面快照';
   }
 
   function formatTimestamp(ts) {
@@ -1456,45 +1624,82 @@
 
   async function loadSubmissions() {
     if (!state.connected) return;
-    el.submissionsList.innerHTML = '<div class="empty-tip">正在读取已提交棋谱…</div>';
+    el.submissionsList.innerHTML = '<div class="empty-tip">正在读取本地归档棋谱…</div>';
     try {
       const data = await apiFetch(`/api/submissions?only=${encodeURIComponent(state.submitFilter)}&limit=50`);
       el.statBeatV3.textContent = String(data.human_beat_v3_count || 0);
+      el.statBeatAi.textContent = String(data.human_beat_ai_count || 0);
       el.statTotalSub.textContent = String(data.total_count || 0);
-      el.tabSubCount.textContent = String(data.human_beat_v3_count || data.total_count || 0);
+      el.tabSubCount.textContent = String(data.total_count || 0);
+      if (data.archive_dir) {
+        el.archiveDirHint.textContent = `本地归档目录：${data.archive_dir}`;
+      }
 
       const items = data.items || [];
       if (!items.length) {
+        el.archiveDetailBox.classList.add('hidden');
         el.submissionsList.innerHTML = `<div class="empty-tip">${
           state.submitFilter === 'human_beat_v3'
-            ? '暂无「人类战胜现役 v3」的已提交棋谱，赢下 v3 后点击提交即可重点收录！'
-            : '暂无已提交棋谱'
+            ? '暂无「人类战胜现役 v3」的自动归档棋谱，赢下 v3 后将立即自动入库！'
+            : (state.submitFilter === 'human_beat_ai'
+              ? '暂无「人类战胜 AI」的自动归档棋谱'
+              : '暂无已归档棋谱（每局分出胜负后将自动入库）')
         }</div>`;
         return;
       }
       el.submissionsList.innerHTML = items.map((item) => {
-        const beat = Boolean(item.human_beat_v3);
-        const resText = item.result && item.result.text
-          ? item.result.text.replace('规则确定结果：', '')
-          : '进行中提交';
+        const beatV3 = Boolean(item.human_beat_v3);
+        const beatAi = Boolean(item.human_beat_ai);
+        const isSel = state.selectedArchiveId === item.submission_id;
+        let badge = '归档对局';
+        if (beatV3) badge = '重点 · 玩家胜 v3';
+        else if (beatAi) badge = `玩家胜 ${item.ai_engine || 'AI'}`;
+        else if (item.ai_beat_human) badge = `${item.ai_engine || 'AI'} 胜玩家`;
+        else if (item.human_drew_ai) badge = '人机真和棋';
+        else if (item.result && item.result.text) badge = item.result.text.replace('规则确定结果：', '');
+
         const sideDesc = item.human_side === 1 ? '人类先手' : item.human_side === 2 ? '人类后手' : '对局';
         const cleanTag = item.clean_blind_test ? '纯盲测·无悔棋' : `悔棋${item.undo_count || 0}${item.analysis_used ? '·开过分析' : ''}`;
+        const autoTag = item.auto_submitted ? '自动归档' : '手动快照';
+        const curveTag = item.has_winrate_curve ? '含胜率曲线' : '';
         const noteHtml = item.submit_note ? `<div class="sub-item-note">${escapeHtml(item.submit_note)}</div>` : '';
         return `
-          <div class="sub-item${beat ? ' priority' : ''}">
+          <div class="sub-item${beatV3 ? ' priority' : ''}${isSel ? ' selected' : ''}" data-sub-id="${escapeHtml(item.submission_id)}">
             <div class="sub-item-head">
               <strong>${escapeHtml(item.tester_name || '匿名专家')}</strong>
-              <span class="tier-badge${beat ? ' priority' : ''}">${beat ? '重点 · 人类胜 v3' : escapeHtml(resText)}</span>
+              <span class="tier-badge${(beatV3 || beatAi) ? ' priority' : ''}">${escapeHtml(badge)}</span>
             </div>
             <div class="sub-item-meta">
               <span>${sideDesc} · ${item.ply} 手</span>
+              <span>${autoTag}</span>
               <span>${cleanTag}</span>
+              ${curveTag ? `<span>${curveTag}</span>` : ''}
               <span>${formatTimestamp(item.submitted_at)}</span>
             </div>
             ${noteHtml}
           </div>
         `;
       }).join('');
+
+      el.submissionsList.querySelectorAll('.sub-item').forEach((node) => {
+        node.addEventListener('click', () => {
+          const id = node.getAttribute('data-sub-id');
+          state.selectedArchiveId = id;
+          el.submissionsList.querySelectorAll('.sub-item').forEach((n) => n.classList.toggle('selected', n === node));
+          loadSubmissionDetailInto(id, el.archiveDetailBox);
+        });
+      });
+
+      // Automatically preview the first item's winrate curve if nothing selected yet
+      const targetId = items.some((x) => x.submission_id === state.selectedArchiveId)
+        ? state.selectedArchiveId
+        : items[0].submission_id;
+      if (targetId) {
+        state.selectedArchiveId = targetId;
+        const selNode = el.submissionsList.querySelector(`[data-sub-id="${CSS.escape(targetId)}"]`);
+        if (selNode) selNode.classList.add('selected');
+        loadSubmissionDetailInto(targetId, el.archiveDetailBox);
+      }
     } catch (err) {
       el.submissionsList.innerHTML = `<div class="empty-tip">读取失败：${escapeHtml(err.message)}</div>`;
     }
@@ -1516,12 +1721,13 @@
     el.modalNote.classList.remove('hidden');
     switchSubmitTab(tab);
     if (tab === 'submit') {
-      // Refresh badge count quietly in background
       apiFetch('/api/submissions?only=all&limit=1')
         .then((d) => {
-          el.tabSubCount.textContent = String(d.human_beat_v3_count || d.total_count || 0);
+          el.tabSubCount.textContent = String(d.total_count || 0);
           el.statBeatV3.textContent = String(d.human_beat_v3_count || 0);
+          el.statBeatAi.textContent = String(d.human_beat_ai_count || 0);
           el.statTotalSub.textContent = String(d.total_count || 0);
+          if (d.archive_dir) el.archiveDirHint.textContent = `本地归档目录：${d.archive_dir}`;
         })
         .catch(() => {});
     }
@@ -1704,19 +1910,18 @@
   el.tabSubmitGame.addEventListener('click', () => switchSubmitTab('submit'));
   el.tabSubmissionsList.addEventListener('click', () => switchSubmitTab('list'));
 
-  el.filterBeatV3.addEventListener('click', () => {
-    state.submitFilter = 'human_beat_v3';
-    el.filterBeatV3.classList.add('active');
-    el.filterAllSub.classList.remove('active');
+  function setSubmitFilter(next) {
+    state.submitFilter = next;
+    el.filterBeatV3.classList.toggle('active', next === 'human_beat_v3');
+    el.filterBeatAi.classList.toggle('active', next === 'human_beat_ai');
+    el.filterAllSub.classList.toggle('active', next === 'all');
     loadSubmissions();
-  });
-  el.filterAllSub.addEventListener('click', () => {
-    state.submitFilter = 'all';
-    el.filterAllSub.classList.add('active');
-    el.filterBeatV3.classList.remove('active');
-    loadSubmissions();
-  });
+  }
+  el.filterBeatV3.addEventListener('click', () => setSubmitFilter('human_beat_v3'));
+  el.filterBeatAi.addEventListener('click', () => setSubmitFilter('human_beat_ai'));
+  el.filterAllSub.addEventListener('click', () => setSubmitFilter('all'));
   el.btnExportBeatV3.addEventListener('click', () => exportSubmissions('human_beat_v3'));
+  el.btnExportBeatAi.addEventListener('click', () => exportSubmissions('human_beat_ai'));
   el.btnExportAll.addEventListener('click', () => exportSubmissions('all'));
 
   el.btnSubmitRecord.addEventListener('click', async () => {
@@ -1729,7 +1934,7 @@
     }
     el.btnSubmitRecord.disabled = true;
     el.noteStatus.className = 'server-msg';
-    el.noteStatus.textContent = '正在校验 strict121 走法并提交入库…';
+    el.noteStatus.textContent = '正在校验并更新归档棋谱与胜率曲线…';
     try {
       const res = await apiFetch('/api/game/submit', {
         method: 'POST',
@@ -1739,22 +1944,23 @@
           note,
         }),
       });
-      // Sync local state flags so UI updates immediately
       if (state.game && state.game.training_flags) {
         state.game.training_flags.submitted_id = res.submission_id;
         state.game.training_flags.already_submitted = true;
+        state.game.training_flags.auto_archived = Boolean(res.auto_submitted);
         if (tester) state.game.tester_name = tester;
       }
-      el.tabSubCount.textContent = String(res.human_beat_v3_count || res.total_submissions || 0);
+      delete state.archiveDetailCache[res.submission_id];
+      el.tabSubCount.textContent = String(res.total_submissions || 0);
       el.noteStatus.className = 'server-msg';
-      el.noteStatus.textContent = res.human_beat_v3
-        ? `提交成功！已重放校验并重点收录至「人类胜 v3」专家库（累计 ${res.human_beat_v3_count} 局，编号 ${res.submission_id}）`
-        : `提交成功！已重放校验入库（累计 ${res.total_submissions} 局，编号 ${res.submission_id}）`;
+      el.noteStatus.textContent = res.updated
+        ? `已同步更新归档棋谱备注（编号 ${res.submission_id}）`
+        : `已保存当前局面快照并计算胜率曲线（编号 ${res.submission_id}）`;
       renderSubmitSummary();
       renderHeaderAndControls();
     } catch (err) {
       el.noteStatus.className = 'server-msg err';
-      el.noteStatus.textContent = err.message || '提交棋谱失败';
+      el.noteStatus.textContent = err.message || '归档保存失败';
     } finally {
       el.btnSubmitRecord.disabled = !state.game || state.game.ply <= 0;
     }

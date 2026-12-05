@@ -26,6 +26,16 @@ from urllib.parse import parse_qs, urlparse
 
 import rules121 as rules
 from engine121 import Search121
+from game_record121 import (
+    CHAMPION_REGISTRY_PATH,
+    CurveEvaluator,
+    build_initial_settings,
+    classify_game_for_training,
+    extract_ai_search_telemetry,
+    make_submission_prefix,
+    read_v3_registry_meta,
+    replay_and_verify,
+)
 from opening121 import BookEngine
 from wdl121_display import WDLAnalysis, terminal_text
 
@@ -33,7 +43,6 @@ ROOT = Path(__file__).resolve().parent
 STATIC_DIR = ROOT / 'docs'
 DEFAULT_LOG_DIR = ROOT / 'logs' / 'expert_web_games'
 DEFAULT_SUBMISSIONS_DIR = ROOT / 'logs' / 'expert_submissions'
-CHAMPION_REGISTRY_PATH = ROOT / 'nn_checkpoints' / 'models' / 'champions' / 'neural121.json'
 
 ENGINE_CATALOG = (
     {'id': 'human', 'label': '人类', 'short': '你', 'is_ai': False},
@@ -70,64 +79,13 @@ def legal_moves_by_start(board, player):
 
 
 def _read_v3_registry_meta():
-    try:
-        if CHAMPION_REGISTRY_PATH.is_file():
-            entry = json.loads(CHAMPION_REGISTRY_PATH.read_text(encoding='utf-8'))
-            return {
-                'version': entry.get('version'),
-                'sha256': entry.get('sha256'),
-                'simulations': entry.get('simulations'),
-            }
-    except Exception:
-        pass
-    return None
-
-
-def classify_game_for_training(ai, winner, reason):
-    """Classify a game for future expert-data curation without fabricating labels."""
-    is_real_terminal = winner is not None and reason != 'max_ply'
-    human_sides = [p for p in (1, 2) if ai[p] == 'human']
-    v3_sides = [p for p in (1, 2) if ai[p] == 'v3']
-    human_side = human_sides[0] if len(human_sides) == 1 else None
-    v3_side = v3_sides[0] if len(v3_sides) == 1 else None
-    is_human_vs_v3 = (human_side is not None and v3_side is not None)
-    human_beat_v3 = bool(is_human_vs_v3 and is_real_terminal and winner == human_side)
-    if human_beat_v3:
-        tier = 'priority_human_beat_v3'
-    elif is_human_vs_v3:
-        tier = 'human_vs_v3_other'
-    elif human_sides and any(ai[p] != 'human' for p in (1, 2)):
-        tier = 'human_vs_other_ai'
-    elif len(human_sides) == 2:
-        tier = 'human_pvp'
-    else:
-        tier = 'ai_vs_ai'
-    return {
-        'human_beat_v3': human_beat_v3,
-        'training_tier': tier,
-        'is_human_vs_v3': is_human_vs_v3,
-        'human_side': human_side,
-        'v3_side': v3_side,
-        'is_real_terminal': is_real_terminal,
-    }
+    return read_v3_registry_meta()
 
 
 def verify_and_hash_trajectory(paths, expected_board, expected_player, expected_ply, expected_result):
     """Independently replay canonical paths from init_board to guarantee strict121 integrity."""
-    g = rules.Game()
-    for step_idx, path in enumerate(paths):
-        if not rules.valid_path(g.board, g.player, path):
-            raise ValueError(f'棋谱重放校验失败：第 {step_idx + 1} 手非法')
-        g.play(path)
-    if (
-        g.board != list(expected_board)
-        or g.player != expected_player
-        or g.ply != expected_ply
-        or g.result() != expected_result
-    ):
-        raise ValueError('棋谱重放终态与当前对局不一致')
-    canonical_bytes = json.dumps(paths, separators=(',', ':')).encode('utf-8')
-    return hashlib.sha256(canonical_bytes).hexdigest()
+    _, traj_sha = replay_and_verify(paths, expected_board, expected_player, expected_ply, expected_result)
+    return traj_sha
 
 
 @dataclass
@@ -137,6 +95,7 @@ class GameSession:
     ai: dict
     use_book: bool
     bottom_first: bool
+    initial_settings: dict = field(default_factory=dict)
     tester_name: str = ''
     generation: int = 0
     last_move: list = None
@@ -151,6 +110,8 @@ class GameSession:
     submitted_id: str = ''
     submitted_ply: int = -1
     submitted_gen: int = -1
+    auto_archived: bool = False
+    archive_subdir: str = ''
     analysis: object = None
     analysis_enabled: bool = False
     analysis_last_poll: float = 0.0
@@ -235,6 +196,7 @@ class Web121Service:
         self,
         engine_pool=None,
         analysis_factory=WDLAnalysis,
+        curve_evaluator=None,
         log_dir=DEFAULT_LOG_DIR,
         submissions_dir=None,
         max_sessions=64,
@@ -243,6 +205,7 @@ class Web121Service:
     ):
         self.engines = engine_pool or EnginePool()
         self.analysis_factory = analysis_factory
+        self.curve_evaluator = curve_evaluator if curve_evaluator is not None else CurveEvaluator(enabled=True)
         self.log_dir = Path(log_dir) if log_dir is not None else None
         if submissions_dir is not None:
             self.submissions_dir = Path(submissions_dir)
@@ -314,6 +277,7 @@ class Web121Service:
                 'schema': 'expert-web121-game-v1',
                 'profile': rules.PROFILE,
                 'session_id': sess.session_id,
+                'initial_settings': sess.initial_settings,
                 'tester_name': sess.tester_name,
                 'created_at': sess.created_at,
                 'updated_at': sess.updated_at,
@@ -322,11 +286,13 @@ class Web121Service:
                 'bottom_first': sess.bottom_first,
                 'ply': sess.game.ply,
                 'result': {'winner': winner, 'reason': reason},
+                'human_beat_ai': flags['human_beat_ai'],
                 'human_beat_v3': flags['human_beat_v3'],
                 'training_tier': flags['training_tier'],
                 'undo_count': sess.undo_count,
                 'analysis_used': sess.analysis_used,
                 'submitted_id': sess.submitted_id or None,
+                'auto_archived': sess.auto_archived,
                 'paths': [list(m['path']) for m in sess.active_moves],
                 'moves': sess.moves_log,
                 'notes': sess.notes,
@@ -389,6 +355,8 @@ class Web121Service:
                 'clean_blind_test': (sess.undo_count == 0 and not sess.analysis_used),
                 'submitted_id': sess.submitted_id or None,
                 'already_submitted': already_submitted,
+                'auto_archived': bool(already_submitted and sess.auto_archived),
+                'archive_subdir': sess.archive_subdir if already_submitted else None,
             },
             'need_ai': current_is_ai,
             'can_undo': can_undo_session(sess.game, sess.ai),
@@ -405,13 +373,15 @@ class Web121Service:
             'ok': True,
             'profile': rules.PROFILE,
             'auth_required': bool(auth_required),
+            'auto_archive_on_finish': True,
+            'archive_dir': str(self.submissions_dir),
             'engines': list(ENGINE_CATALOG),
             'coords': [list(c) for c in rules.COORDS],
             'home': {'1': sorted(rules.HOME[1]), '2': sorted(rules.HOME[2])},
         }
 
     def new_game(self, ai_p1='human', ai_p2='v3', use_book=True, bottom_first=True, tester_name='', auto_ai=False, think_level=None):
-        think_seconds(think_level)
+        think_secs = think_seconds(think_level)
         if ai_p1 not in VALID_ENGINE_IDS or ai_p2 not in VALID_ENGINE_IDS:
             raise ValueError('无效的棋手类型')
         # Pre-validate selected AI engines before creating the session
@@ -421,14 +391,29 @@ class Web121Service:
 
         stamp = time.strftime('%Y%m%d_%H%M%S')
         sid = f'{stamp}_{secrets.token_hex(4)}'
+        now_ts = time.time()
+        clean_tester = str(tester_name or '').strip()[:40]
+        init_cfg = build_initial_settings(
+            ai_p1=ai_p1,
+            ai_p2=ai_p2,
+            use_book=use_book,
+            bottom_first=bottom_first,
+            think_level=think_level,
+            think_secs=think_secs,
+            tester_name=clean_tester,
+            created_at=now_ts,
+        )
         sess = GameSession(
             session_id=sid,
             game=rules.Game(),
             ai={1: ai_p1, 2: ai_p2},
             use_book=bool(use_book),
             bottom_first=bool(bottom_first),
-            tester_name=str(tester_name or '').strip()[:40],
+            initial_settings=init_cfg,
+            tester_name=clean_tester,
             generation=1,
+            created_at=now_ts,
+            updated_at=now_ts,
         )
         with self._sessions_lock:
             if len(self._sessions) >= self.max_sessions:
@@ -451,12 +436,21 @@ class Web121Service:
             sess.updated_at = time.time()
             return self._serialize_state(sess)
 
+    def _try_auto_archive(self, sess):
+        """Automatically archive a finished real-terminal game with full winrate curve."""
+        try:
+            self._archive_session(sess, auto_submitted=True)
+        except Exception:
+            # Never break gameplay response if disk/model error occurs
+            pass
+
     def play_human_move(self, session_id, path, auto_ai=False, expected_ply=None, think_level=None):
         think_seconds(think_level)
         sess = self._get_session(session_id)
         if not isinstance(path, list) or len(path) < 2 or not all(type(x) is int for x in path):
             raise ValueError('走法路径格式无效')
         ai_needed = False
+        should_auto_archive = False
         with sess.lock:
             # Idempotent retry support: if client retried an already-applied move due to flaky network, return current state cleanly.
             if expected_ply is not None and sess.game.ply > int(expected_ply):
@@ -488,13 +482,19 @@ class Web121Service:
                 }
                 sess.moves_log.append(step_rec)
                 sess.active_moves.append(dict(step_rec))
-                winner_after, _ = sess.game.result()
+                winner_after, reason_after = sess.game.result()
                 ai_needed = bool(auto_ai and winner_after is None and sess.ai[sess.game.player] != 'human')
+                should_auto_archive = bool(winner_after is not None and reason_after != 'max_ply')
                 if not ai_needed and sess.analysis is not None:
                     sess.analysis.update(sess.game, sess.generation, paused=not sess.analysis_enabled)
                 self._persist_session(sess)
-                if not ai_needed:
+                if not ai_needed and not should_auto_archive:
                     return self._serialize_state(sess)
+
+        if should_auto_archive:
+            self._try_auto_archive(sess)
+            with sess.lock:
+                return self._serialize_state(sess)
 
         # Execute immediate AI reply inside the same HTTP round-trip to halve mobile latency
         return self.play_ai_step(session_id, think_level)
@@ -521,6 +521,19 @@ class Web121Service:
         if not path:
             raise RuntimeError('AI 未返回有效走法')
 
+        is_book = bool(info.get('book_hit'))
+        ai_search = None if is_book else extract_ai_search_telemetry(engine_id, player, info, path)
+        should_auto_archive = False
+        ai_move_meta = {
+            'path': list(path),
+            'player': player,
+            'book_hit': is_book,
+            'elapsed_ms': elapsed_ms,
+            'think_level': think_level,
+            'think_seconds': seconds,
+            'nodes': info.get('nodes'),
+        }
+
         with sess.lock:
             # Discard stale move if session was undone or reset while AI was thinking
             if sess.generation != gen_snap or sess.game.ply != ply_snap or sess.game.player != player:
@@ -529,7 +542,6 @@ class Web121Service:
                 raise RuntimeError('搜索返回非法走法')
             sess.game.play(path)
             sess.last_move = list(path)
-            is_book = bool(info.get('book_hit'))
             sess.last_source = '上一AI步：开局库' if is_book else '上一AI步：引擎搜索'
             sess.updated_at = time.time()
             step_rec = {
@@ -539,23 +551,27 @@ class Web121Service:
                 'source': 'opening_book' if is_book else f'engine:{engine_id}',
                 'elapsed_ms': elapsed_ms,
                 'think_level': think_level,
+                'think_seconds': seconds,
                 'nodes': info.get('nodes'),
+                'ai_search': ai_search,
                 'timestamp': sess.updated_at,
             }
             sess.moves_log.append(step_rec)
             sess.active_moves.append(dict(step_rec))
+            winner_after, reason_after = sess.game.result()
+            should_auto_archive = bool(winner_after is not None and reason_after != 'max_ply')
             if sess.analysis is not None:
                 sess.analysis.update(sess.game, sess.generation, paused=not sess.analysis_enabled)
             self._persist_session(sess)
+            if not should_auto_archive:
+                state = self._serialize_state(sess)
+                state['ai_move'] = ai_move_meta
+                return state
+
+        self._try_auto_archive(sess)
+        with sess.lock:
             state = self._serialize_state(sess)
-            state['ai_move'] = {
-                'path': list(path),
-                'player': player,
-                'book_hit': is_book,
-                'elapsed_ms': elapsed_ms,
-                'think_level': think_level,
-                'nodes': info.get('nodes'),
-            }
+            state['ai_move'] = ai_move_meta
             return state
 
     def undo(self, session_id):
@@ -654,6 +670,7 @@ class Web121Service:
         text = str(note or '').strip()
         if not text:
             raise ValueError('备注内容不能为空')
+        sync_archive = False
         with sess.lock:
             if tester_name is not None and str(tester_name).strip():
                 sess.tester_name = str(tester_name).strip()[:40]
@@ -664,84 +681,157 @@ class Web121Service:
             })
             sess.updated_at = time.time()
             self._persist_session(sess)
-            return {'ok': True, 'notes_count': len(sess.notes)}
+            sync_archive = bool(
+                sess.submitted_id
+                and sess.submitted_ply == sess.game.ply
+                and sess.submitted_gen == sess.generation
+            )
+            notes_cnt = len(sess.notes)
+        if sync_archive:
+            try:
+                self._archive_session(sess, note=text[:500], auto_submitted=sess.auto_archived)
+            except Exception:
+                pass
+        return {'ok': True, 'notes_count': notes_cnt, 'synced_archive': sync_archive}
 
-    def submit_game(self, session_id, tester_name=None, note=None):
-        """Formally submit a replay-verified strict121 game record, prioritizing human wins over v3."""
-        sess = self._get_session(session_id)
+    def _archive_session(self, sess, tester_name=None, note=None, auto_submitted=False):
+        """Replay-verify, compute winrate curve & auto-labels from initial settings, and persist atomically."""
         with sess.lock:
             if sess.game.ply <= 0 or not sess.active_moves:
-                raise ValueError('当前尚未走棋，至少走一步后才可提交棋谱')
+                raise ValueError('当前尚未走棋，至少走一步后才可归档棋谱')
             if tester_name is not None and str(tester_name).strip():
                 sess.tester_name = str(tester_name).strip()[:40]
             submit_note = str(note or '').strip()[:500]
-            if submit_note:
+            if submit_note and (not sess.notes or sess.notes[-1].get('text') != submit_note):
                 sess.notes.append({
                     'ply': sess.game.ply,
                     'text': submit_note,
                     'kind': 'submission',
                     'timestamp': time.time(),
                 })
+            elif not submit_note:
+                # Preserve latest submission/note text if updating an already archived record
+                for n in reversed(sess.notes):
+                    if n.get('text'):
+                        submit_note = n['text']
+                        break
 
-            paths = [list(m['path']) for m in sess.active_moves]
+            snap_paths = [list(m['path']) for m in sess.active_moves]
+            snap_steps = [dict(m) for m in sess.active_moves]
+            snap_notes = [dict(n) for n in sess.notes]
+            snap_board = list(sess.game.board)
+            snap_player = sess.game.player
+            snap_ply = sess.game.ply
+            snap_gen = sess.generation
             winner, reason = sess.game.result()
-            traj_sha = verify_and_hash_trajectory(
-                paths, sess.game.board, sess.game.player, sess.game.ply, (winner, reason)
+            res_text = terminal_text(sess.game)
+            snap_ai = {1: sess.ai[1], 2: sess.ai[2]}
+            snap_init = dict(sess.initial_settings) if sess.initial_settings else build_initial_settings(
+                sess.ai[1], sess.ai[2], sess.use_book, sess.bottom_first, tester_name=sess.tester_name, created_at=sess.created_at
             )
-            flags = classify_game_for_training(sess.ai, winner, reason)
+            snap_use_book = sess.use_book
+            snap_bottom_first = sess.bottom_first
+            snap_tester = sess.tester_name or '匿名专家'
+            snap_undo = sess.undo_count
+            snap_analysis_used = sess.analysis_used
             same_snapshot = bool(
                 sess.submitted_id
-                and sess.submitted_ply == sess.game.ply
-                and sess.submitted_gen == sess.generation
+                and sess.submitted_ply == snap_ply
+                and sess.submitted_gen == snap_gen
             )
-            sub_id = sess.submitted_id if same_snapshot else (
-                f"{'win_v3' if flags['human_beat_v3'] else 'game'}_{time.strftime('%Y%m%d_%H%M%S')}_{secrets.token_hex(4)}"
-            )
-            now_ts = time.time()
-            think_levels = sorted({
-                int(m['think_level']) for m in sess.active_moves
-                if m.get('think_level') is not None
-            })
-            record = {
-                'schema': 'expert-submission121-v1',
-                'submission_id': sub_id,
-                'session_id': sess.session_id,
-                'submitted_at': now_ts,
-                'profile': rules.PROFILE,
-                'tester_name': sess.tester_name or '匿名专家',
-                'submit_note': submit_note,
-                'ai': {'1': sess.ai[1], '2': sess.ai[2]},
-                'use_book': sess.use_book,
-                'bottom_first': sess.bottom_first,
-                'ply': sess.game.ply,
-                'result': {'winner': winner, 'reason': reason, 'text': terminal_text(sess.game)},
-                'completed': winner is not None,
-                'is_real_terminal': flags['is_real_terminal'],
-                'human_beat_v3': flags['human_beat_v3'],
-                'training_tier': flags['training_tier'],
-                'human_side': flags['human_side'],
-                'v3_side': flags['v3_side'],
-                'undo_count': sess.undo_count,
-                'analysis_used': sess.analysis_used,
-                'clean_blind_test': (sess.undo_count == 0 and not sess.analysis_used),
-                'think_levels': think_levels,
-                'v3_registry': _read_v3_registry_meta() if flags['v3_side'] is not None else None,
-                'replay_verified': True,
-                'trajectory_sha256': traj_sha,
-                'paths': paths,
-                'step_records': [dict(m) for m in sess.active_moves],
-                'notes': [dict(n) for n in sess.notes],
-                'final_board': list(sess.game.board),
-            }
-            sess.submitted_id = sub_id
-            sess.submitted_ply = sess.game.ply
-            sess.submitted_gen = sess.generation
-            sess.updated_at = now_ts
-            self._persist_session(sess)
+            prev_sub_id = sess.submitted_id
+            prev_auto = sess.auto_archived
 
-        # Persist verified record atomically into all/ and (when human beat v3) human_beat_v3/
+        # Heavy verification + batched neural winrate curve evaluation runs OUTSIDE sess.lock
+        states, traj_sha = replay_and_verify(
+            snap_paths, snap_board, snap_player, snap_ply, (winner, reason)
+        )
+        flags = classify_game_for_training(snap_ai, winner, reason)
+        winrate_curve, curve_meta, highlights = self.curve_evaluator.evaluate_trajectory(
+            states, snap_paths, snap_steps, flags
+        )
+
+        sub_id = prev_sub_id if same_snapshot else (
+            f"{make_submission_prefix(flags)}_{time.strftime('%Y%m%d_%H%M%S')}_{secrets.token_hex(4)}"
+        )
+        is_auto = bool(prev_auto or auto_submitted)
+        now_ts = time.time()
+        think_levels = sorted({
+            int(m['think_level']) for m in snap_steps
+            if m.get('think_level') is not None
+        })
+        if flags['human_beat_v3']:
+            archive_subdir = 'human_beat_v3'
+        elif flags['human_beat_ai']:
+            archive_subdir = 'human_beat_other_ai'
+        else:
+            archive_subdir = 'all'
+
+        labels = {
+            **flags,
+            'auto_submitted': is_auto,
+            'undo_count': snap_undo,
+            'analysis_used': snap_analysis_used,
+            'clean_blind_test': (snap_undo == 0 and not snap_analysis_used),
+            'use_book': snap_use_book,
+            'think_levels': think_levels,
+            'book_plies': highlights['book_plies'],
+            'first_novel_ply': highlights['first_novel_ply'],
+            'human_plies': highlights['human_plies'],
+            'ai_plies': highlights['ai_plies'],
+            'archive_subdir': archive_subdir,
+        }
+
+        record = {
+            'schema': 'expert-submission121-v2',
+            'submission_id': sub_id,
+            'session_id': sess.session_id,
+            'submitted_at': now_ts,
+            'auto_submitted': is_auto,
+            'profile': rules.PROFILE,
+            'tester_name': snap_tester,
+            'submit_note': submit_note,
+            'initial_settings': snap_init,
+            'ai': {'1': snap_ai[1], '2': snap_ai[2]},
+            'use_book': snap_use_book,
+            'bottom_first': snap_bottom_first,
+            'ply': snap_ply,
+            'result': {'winner': winner, 'reason': reason, 'text': res_text},
+            'completed': winner is not None,
+            'labels': labels,
+            # Top-level mirrors for direct JSON/jq filtering
+            'is_real_terminal': flags['is_real_terminal'],
+            'decisive_result': flags['decisive_result'],
+            'outcome_for_p1': flags['outcome_for_p1'],
+            'human_beat_ai': flags['human_beat_ai'],
+            'human_beat_v3': flags['human_beat_v3'],
+            'ai_beat_human': flags['ai_beat_human'],
+            'human_drew_ai': flags['human_drew_ai'],
+            'training_tier': flags['training_tier'],
+            'human_side': flags['human_side'],
+            'ai_side': flags['ai_side'],
+            'ai_engine': flags['ai_engine'],
+            'v3_side': flags['v3_side'],
+            'undo_count': snap_undo,
+            'analysis_used': snap_analysis_used,
+            'clean_blind_test': labels['clean_blind_test'],
+            'think_levels': think_levels,
+            'archive_subdir': archive_subdir,
+            'v3_registry': _read_v3_registry_meta() if flags['v3_side'] is not None else None,
+            'replay_verified': True,
+            'trajectory_sha256': traj_sha,
+            'winrate_curve_meta': curve_meta,
+            'training_highlights': highlights,
+            'winrate_curve': winrate_curve,
+            'paths': snap_paths,
+            'step_records': snap_steps,
+            'notes': snap_notes,
+            'final_board': snap_board,
+        }
+
         all_dir = self.submissions_dir / 'all'
-        priority_dir = self.submissions_dir / 'human_beat_v3'
+        priority_v3_dir = self.submissions_dir / 'human_beat_v3'
+        priority_ai_dir = self.submissions_dir / 'human_beat_other_ai'
         index_path = self.submissions_dir / 'submissions.jsonl'
         with self._submissions_lock:
             all_dir.mkdir(parents=True, exist_ok=True)
@@ -750,7 +840,7 @@ class Web121Service:
                 tmp_cfg = cfg_path.with_suffix('.tmp')
                 tmp_cfg.write_text(
                     json.dumps(
-                        {'profile': rules.PROFILE, 'schema': 'expert-submission121-v1'},
+                        {'profile': rules.PROFILE, 'schema': 'expert-submission121-v2'},
                         ensure_ascii=False,
                         indent=2,
                     ) + '\n',
@@ -763,9 +853,15 @@ class Web121Service:
             tmp_all.write_text(serialized, encoding='utf-8')
             tmp_all.replace(all_target)
 
-            if record['human_beat_v3']:
-                priority_dir.mkdir(parents=True, exist_ok=True)
-                p_target = priority_dir / f'{sub_id}.json'
+            if flags['human_beat_v3']:
+                priority_v3_dir.mkdir(parents=True, exist_ok=True)
+                p_target = priority_v3_dir / f'{sub_id}.json'
+                tmp_p = p_target.with_suffix('.tmp')
+                tmp_p.write_text(serialized, encoding='utf-8')
+                tmp_p.replace(p_target)
+            elif flags['human_beat_ai']:
+                priority_ai_dir.mkdir(parents=True, exist_ok=True)
+                p_target = priority_ai_dir / f'{sub_id}.json'
                 tmp_p = p_target.with_suffix('.tmp')
                 tmp_p.write_text(serialized, encoding='utf-8')
                 tmp_p.replace(p_target)
@@ -774,39 +870,72 @@ class Web121Service:
                 'submission_id': sub_id,
                 'session_id': record['session_id'],
                 'submitted_at': now_ts,
-                'tester_name': record['tester_name'],
+                'auto_submitted': is_auto,
+                'tester_name': snap_tester,
                 'ai': record['ai'],
-                'use_book': record['use_book'],
-                'ply': record['ply'],
+                'ai_engine': flags['ai_engine'],
+                'use_book': snap_use_book,
+                'ply': snap_ply,
                 'result': record['result'],
                 'completed': record['completed'],
-                'human_beat_v3': record['human_beat_v3'],
-                'training_tier': record['training_tier'],
-                'human_side': record['human_side'],
-                'v3_side': record['v3_side'],
-                'undo_count': record['undo_count'],
-                'analysis_used': record['analysis_used'],
-                'clean_blind_test': record['clean_blind_test'],
+                'is_real_terminal': flags['is_real_terminal'],
+                'decisive_result': flags['decisive_result'],
+                'human_beat_ai': flags['human_beat_ai'],
+                'human_beat_v3': flags['human_beat_v3'],
+                'ai_beat_human': flags['ai_beat_human'],
+                'human_drew_ai': flags['human_drew_ai'],
+                'training_tier': flags['training_tier'],
+                'archive_subdir': archive_subdir,
+                'human_side': flags['human_side'],
+                'v3_side': flags['v3_side'],
+                'undo_count': snap_undo,
+                'analysis_used': snap_analysis_used,
+                'clean_blind_test': labels['clean_blind_test'],
                 'think_levels': think_levels,
+                'book_plies': highlights['book_plies'],
+                'has_winrate_curve': bool(curve_meta['has_wdl_curve'] or curve_meta['has_v3_curve']),
+                'wdl_brier_p1': highlights['wdl_brier_p1'],
+                'v3_value_mse_p1': highlights['v3_value_mse_p1'],
+                'human_comeback_margin': highlights['human_comeback_margin'],
                 'submit_note': submit_note,
                 'trajectory_sha256': traj_sha,
             }
             with index_path.open('a', encoding='utf-8') as fh:
                 fh.write(json.dumps(summary_row, ensure_ascii=False) + '\n')
 
+        with sess.lock:
+            if sess.generation == snap_gen and sess.game.ply == snap_ply:
+                sess.submitted_id = sub_id
+                sess.submitted_ply = snap_ply
+                sess.submitted_gen = snap_gen
+                sess.auto_archived = is_auto
+                sess.archive_subdir = archive_subdir
+                sess.updated_at = now_ts
+                self._persist_session(sess)
+
         stats = self.list_submissions(limit=1)
         return {
             'ok': True,
             'submission_id': sub_id,
             'updated': same_snapshot,
-            'human_beat_v3': record['human_beat_v3'],
-            'training_tier': record['training_tier'],
-            'clean_blind_test': record['clean_blind_test'],
+            'auto_submitted': is_auto,
+            'human_beat_ai': flags['human_beat_ai'],
+            'human_beat_v3': flags['human_beat_v3'],
+            'training_tier': flags['training_tier'],
+            'archive_subdir': archive_subdir,
+            'clean_blind_test': labels['clean_blind_test'],
             'replay_verified': True,
+            'has_winrate_curve': bool(curve_meta['has_wdl_curve'] or curve_meta['has_v3_curve']),
             'trajectory_sha256': traj_sha,
             'total_submissions': stats['total_count'],
             'human_beat_v3_count': stats['human_beat_v3_count'],
+            'human_beat_ai_count': stats['human_beat_ai_count'],
         }
+
+    def submit_game(self, session_id, tester_name=None, note=None):
+        """Manually archive (or update note on an auto-archived) verified strict121 game record."""
+        sess = self._get_session(session_id)
+        return self._archive_session(sess, tester_name=tester_name, note=note, auto_submitted=False)
 
     def _load_submission_summaries(self):
         index_path = self.submissions_dir / 'submissions.jsonl'
@@ -836,8 +965,11 @@ class Web121Service:
         rows = self._load_submission_summaries()
         total = len(rows)
         beat_v3 = sum(1 for row in rows if row.get('human_beat_v3'))
+        beat_ai = sum(1 for row in rows if row.get('human_beat_ai') or row.get('human_beat_v3'))
         if only == 'human_beat_v3':
             filtered = [row for row in rows if row.get('human_beat_v3')]
+        elif only == 'human_beat_ai':
+            filtered = [row for row in rows if row.get('human_beat_ai') or row.get('human_beat_v3')]
         else:
             filtered = rows
         cap = max(1, min(200, int(limit or 50)))
@@ -845,14 +977,29 @@ class Web121Service:
             'ok': True,
             'total_count': total,
             'human_beat_v3_count': beat_v3,
+            'human_beat_ai_count': beat_ai,
+            'archive_dir': str(self.submissions_dir),
             'only': only or 'all',
             'items': filtered[:cap],
         }
+
+    def get_submission_detail(self, submission_id):
+        sid = str(submission_id or '').strip()
+        if not sid or any(ch not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-' for ch in sid):
+            raise ValueError('无效的棋谱编号')
+        all_dir = (self.submissions_dir / 'all').resolve()
+        target = (all_dir / f'{sid}.json').resolve()
+        if not target.is_relative_to(all_dir) or not target.is_file():
+            raise KeyError('未找到该归档棋谱')
+        with self._submissions_lock:
+            return json.loads(target.read_text(encoding='utf-8'))
 
     def export_submissions_jsonl(self, only=None):
         rows = self._load_submission_summaries()
         if only == 'human_beat_v3':
             rows = [row for row in rows if row.get('human_beat_v3')]
+        elif only == 'human_beat_ai':
+            rows = [row for row in rows if row.get('human_beat_ai') or row.get('human_beat_v3')]
         all_dir = self.submissions_dir / 'all'
         lines = []
         with self._submissions_lock:
@@ -950,10 +1097,19 @@ def make_handler(service, static_dir=STATIC_DIR, token=''):
                         limit = int(query.get('limit', ['50'])[0])
                         self._send_json(HTTPStatus.OK, service.list_submissions(only=only, limit=limit))
                         return
+                    if path == '/api/submissions/detail':
+                        sub_id = query.get('id', [''])[0]
+                        self._send_json(HTTPStatus.OK, service.get_submission_detail(sub_id))
+                        return
                     if path == '/api/submissions/export':
                         only = query.get('only', ['all'])[0]
                         raw = service.export_submissions_jsonl(only=only)
-                        fname = 'human_beat_v3_121.jsonl' if only == 'human_beat_v3' else 'expert_submissions_121.jsonl'
+                        if only == 'human_beat_v3':
+                            fname = 'human_beat_v3_121.jsonl'
+                        elif only == 'human_beat_ai':
+                            fname = 'human_beat_ai_121.jsonl'
+                        else:
+                            fname = 'expert_submissions_121.jsonl'
                         self.send_response(HTTPStatus.OK)
                         self._send_cors()
                         self.send_header('Content-Type', 'application/x-ndjson; charset=utf-8')
@@ -1110,8 +1266,8 @@ def main():
     print(f'  本机访问：http://127.0.0.1:{args.port}/')
     if lan_ip:
         print(f'  同 Wi-Fi 手机测试：http://{lan_ip}:{args.port}/')
-    print(f'  专家对局自动存档目录：{svc.log_dir}')
-    print(f'  专家提交棋谱归档目录：{svc.submissions_dir}（含 human_beat_v3/ 重点目录）')
+    print(f'  对局流水自动日志目录：{svc.log_dir}')
+    print(f'  分出胜负自动归档目录：{svc.submissions_dir}（自动重放校验 + 胜率预测曲线，含 human_beat_v3/ 与 human_beat_other_ai/）')
     if args.token:
         print('  访问口令保护：已开启（在前端链接中附带 &token=<你的口令>）')
     else:

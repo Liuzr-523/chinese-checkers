@@ -66,14 +66,16 @@ cd /Users/liuzirui/Desktop/py/chinese-checkers
 
 ---
 
-## 三、查看与导出专家提交棋谱（重点收录“人类战胜现役 v3”）
+## 三、分出胜负自动归档与胜率预测曲线（无需手动提交）
 
-1. **普通对局流水**自动保存在本机：`logs/expert_web_games/`
-2. **正式提交的专家棋谱**经服务端 `strict121` 完整重放校验与去悔棋清洗后归档至：`logs/expert_submissions/`（支持环境变量 `CC121_SUBMISSIONS_DIR` 覆盖）：
-   - `logs/expert_submissions/human_beat_v3/`：**重点目录！专门收录「人类在真实终局中战胜现役神经网络 v3」的高价值专家棋谱**（同时标注先/后手、AI 思考档位、是否无悔棋/盲测未开分析、`v3` 模型 SHA-256 与整条轨迹 SHA-256）；
-   - `logs/expert_submissions/all/`：全部已提交对局（含中盘/其他 AI 对局）；
-   - `logs/expert_submissions/submissions.jsonl`：提交索引账本。
-3. **网页端一键查看与导出**：点击页面右下角「**提交棋谱**」→ 切到「**已提交棋谱库**」，可直接查看累计胜 `v3` 局数，并点击「**导出胜 v3**」下载 `human_beat_v3_121.jsonl`（即使部署在云端容器也能随时一键下载回本地用于后续训练审计）。
+1. **普通对局流水**实时保存于本机：`logs/expert_web_games/`
+2. **分出胜负（或真实终局和棋）自动归档**：一旦对局达到真实终局（不含 240 手限步截断），服务端会立即自动完成 `strict121` 完整重放校验、去除悔棋脏步、**按开局设置自动标注**（是否玩家赢了 AI / 赢了现役 `v3`、先后手、是否开局库、思考档位、无悔棋/盲测标记），并同步计算**全盘胜率预测曲线**（独立实验 WDL 模型胜率曲线 + 现役 `v3` 价值头曲线 + 人类走法在 `v3` 策略头中的排名/先验概率 + 关键转折点与 `v3` 价值盲区误差），直接存入本地文件夹 `logs/expert_submissions/`（支持环境变量 `CC121_SUBMISSIONS_DIR` 覆盖）：
+   - `logs/expert_submissions/human_beat_v3/`：**最高优先级目录**，自动收录人类真实击败现役神经网络 `v3` 的专家棋谱；
+   - `logs/expert_submissions/human_beat_other_ai/`：自动收录人类真实击败其他 AI（`c_pvs` / `python`）的对局；
+   - `logs/expert_submissions/all/`：全部已归档对局（每局含 `initial_settings`、`labels`、`winrate_curve`、`training_highlights`、`paths`、`step_records`）；
+   - `logs/expert_submissions/submissions.jsonl`：摘要索引账本；
+   - `logs/expert_submissions/config.json`：`strict121` 规则声明（直接兼容 `history121_exclusions.py` 全轨迹轨道审计）。
+3. **网页端查看胜率曲线与一键导出**：点击页面右下角「**棋谱归档**」（或终局横幅「**查看胜率曲线**」），可直接查看本局及历史归档对局的中文胜率预测曲线、人类意外好手与误差统计，并一键导出 `human_beat_v3_121.jsonl` / `human_beat_ai_121.jsonl` / `expert_submissions_121.jsonl`。
 
 ## 四、注意事项
 

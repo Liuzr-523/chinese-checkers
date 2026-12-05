@@ -407,5 +407,219 @@ class Web121ServerTests(unittest.TestCase):
             self.assertGreaterEqual(len(manifest['orbits']), sess.game.ply)
 
 
+    def _play_to_one_move_before_p1_win(self, sess, ai_source='engine:v3'):
+        def dist_to_tip(pos, tip):
+            q1, r1 = r.COORDS[pos]
+            q2, r2 = r.COORDS[tip]
+            return max(abs(q1 - q2), abs(r1 - r2), abs((q1 + r1) - (q2 + r2)))
+
+        for _ in range(180):
+            p = sess.game.player
+            moves = r.get_all_moves(sess.game.board, p)
+            if p == 1:
+                chosen = max(
+                    moves,
+                    key=lambda sp: (
+                        (sp[1][-1] in r.GOAL[1]) - (sp[0] in r.GOAL[1]),
+                        dist_to_tip(sp[0], 120) - dist_to_tip(sp[1][-1], 120),
+                        r.COORDS[sp[1][-1]][1] - r.COORDS[sp[0]][1],
+                    ),
+                )[1]
+                # Stop right before the winning move so caller can execute it via HTTP /api/game/move
+                next_board = r.apply_move(sess.game.board, chosen)
+                next_w, next_reason = r.terminal(next_board, 2, sess.game.ply + 1, sess.game.repetitions)
+                if next_w == 1 and next_reason != 'max_ply':
+                    return list(chosen)
+            else:
+                chosen = min(
+                    moves,
+                    key=lambda sp: (
+                        sess.game.repetitions.get((tuple(r.apply_move(sess.game.board, sp[1])), 1), 0),
+                        dist_to_tip(sp[0], 0) - dist_to_tip(sp[1][-1], 0),
+                    ),
+                )[1]
+            rec = {'ply': sess.game.ply, 'player': p, 'path': list(chosen), 'source': 'human' if p == 1 else ai_source}
+            sess.game.play(chosen)
+            sess.moves_log.append(rec)
+            sess.active_moves.append(dict(rec))
+        raise AssertionError('未能构造出 P1 真实终局获胜局面')
+
+    def test_auto_archive_on_win_with_real_winrate_curve_and_initial_setting_labels(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = Path(tmp) / 'games'
+            sub_dir = Path(tmp) / 'submissions'
+            base, service, _ = self._start_server(log_dir=log_dir, submissions_dir=sub_dir)
+
+            # 1) Human (P1) vs v3 (P2): final move via HTTP /api/game/move MUST auto-archive with real winrate curve!
+            _, _, st_v3 = self._req(base, '/api/game/new', 'POST', {
+                'ai_p1': 'human',
+                'ai_p2': 'v3',
+                'use_book': False,
+                'bottom_first': True,
+                'think_level': 2,
+                'tester_name': '自动归档测试员',
+            })
+            sid_v3 = st_v3['session_id']
+            sess_v3 = service._get_session(sid_v3)
+            winning_path_v3 = self._play_to_one_move_before_p1_win(sess_v3, ai_source='engine:v3')
+
+            # Execute the decisive winning move via HTTP (NO manual /api/game/submit call!)
+            code, _, st_after = self._req(base, '/api/game/move', 'POST', {
+                'session_id': sid_v3,
+                'path': winning_path_v3,
+                'auto_ai': True,
+                'think_level': 2,
+            })
+            self.assertEqual(code, 200)
+            self.assertEqual(st_after['result']['winner'], 1)
+            tf = st_after['training_flags']
+            self.assertTrue(tf['already_submitted'])
+            self.assertTrue(tf['auto_archived'])
+            self.assertTrue(tf['human_beat_ai'])
+            self.assertTrue(tf['human_beat_v3'])
+            self.assertEqual(tf['archive_subdir'], 'human_beat_v3')
+            sub_id_v3 = tf['submitted_id']
+            self.assertTrue(sub_id_v3.startswith('win_v3_p1_'))
+
+            # Check files landed automatically in BOTH all/ and human_beat_v3/
+            all_path = sub_dir / 'all' / f'{sub_id_v3}.json'
+            prio_path = sub_dir / 'human_beat_v3' / f'{sub_id_v3}.json'
+            self.assertTrue(all_path.is_file())
+            self.assertTrue(prio_path.is_file())
+            rec = json.loads(all_path.read_text(encoding='utf-8'))
+            self.assertEqual(rec['schema'], 'expert-submission121-v2')
+            self.assertTrue(rec['auto_submitted'])
+            self.assertTrue(rec['replay_verified'])
+            self.assertEqual(rec['initial_settings']['ai_p1'], 'human')
+            self.assertEqual(rec['initial_settings']['ai_p2'], 'v3')
+            self.assertEqual(rec['initial_settings']['matchup_type'], 'human_vs_v3')
+            self.assertEqual(rec['initial_settings']['initial_think_level'], 2)
+            self.assertEqual(rec['initial_settings']['initial_think_seconds'], 3.5)
+            self.assertTrue(rec['labels']['human_beat_ai'])
+            self.assertTrue(rec['labels']['human_beat_v3'])
+            self.assertTrue(rec['labels']['human_won_as_first'])
+            self.assertEqual(rec['labels']['outcome_for_p1'], 1)
+
+            # Verify full-game winrate prediction curve & training highlights computed automatically
+            curve = rec['winrate_curve']
+            self.assertEqual(len(curve), rec['ply'] + 1)
+            self.assertTrue(rec['winrate_curve_meta']['has_wdl_curve'])
+            self.assertTrue(rec['winrate_curve_meta']['has_v3_curve'])
+            self.assertEqual(curve[-1]['terminal_exact_p1'], [1.0, 0.0, 0.0])
+            for pt in curve[:-1]:
+                self.assertEqual(len(pt['wdl_p1']), 3)
+                self.assertAlmostEqual(sum(pt['wdl_p1']), 1.0, places=3)
+                self.assertGreaterEqual(pt['expected_score_p1'], 0.0)
+                self.assertLessEqual(pt['expected_score_p1'], 1.0)
+                self.assertGreaterEqual(pt['v3_value_p1'], -1.0)
+                self.assertLessEqual(pt['v3_value_p1'], 1.0)
+                self.assertGreaterEqual(pt['played_move_v3_rank'], 1)
+                self.assertGreater(pt['played_move_v3_prior'], 0.0)
+                self.assertIsNotNone(pt['p1_win_delta'])
+            hl = rec['training_highlights']
+            self.assertTrue(len(hl['turning_points']) >= 1)
+            self.assertIsNotNone(hl['wdl_brier_p1'])
+            self.assertIsNotNone(hl['v3_value_mse_p1'])
+
+            # Post-game note syncs into already-archived file without duplicating count
+            _, _, note_res = self._req(base, '/api/game/note', 'POST', {
+                'session_id': sid_v3,
+                'note': '自动归档后补记：右路连跳破局',
+            })
+            self.assertTrue(note_res['synced_archive'])
+            rec_updated = json.loads(all_path.read_text(encoding='utf-8'))
+            self.assertEqual(rec_updated['submit_note'], '自动归档后补记：右路连跳破局')
+
+            # 2) Human (P1) vs c_pvs (P2): auto-archives into human_beat_other_ai/ (NOT human_beat_v3/)
+            _, _, st_c = self._req(base, '/api/game/new', 'POST', {
+                'ai_p1': 'human', 'ai_p2': 'c_pvs', 'use_book': False, 'bottom_first': True, 'tester_name': '测试员B',
+            })
+            sid_c = st_c['session_id']
+            sess_c = service._get_session(sid_c)
+            winning_path_c = self._play_to_one_move_before_p1_win(sess_c, ai_source='engine:c_pvs')
+            _, _, st_c_end = self._req(base, '/api/game/move', 'POST', {
+                'session_id': sid_c, 'path': winning_path_c, 'auto_ai': True,
+            })
+            tf_c = st_c_end['training_flags']
+            self.assertTrue(tf_c['auto_archived'])
+            self.assertTrue(tf_c['human_beat_ai'])
+            self.assertFalse(tf_c['human_beat_v3'])
+            self.assertEqual(tf_c['archive_subdir'], 'human_beat_other_ai')
+            sub_id_c = tf_c['submitted_id']
+            self.assertTrue(sub_id_c.startswith('win_c_pvs_p1_'))
+            self.assertTrue((sub_dir / 'human_beat_other_ai' / f'{sub_id_c}.json').is_file())
+            self.assertFalse((sub_dir / 'human_beat_v3' / f'{sub_id_c}.json').exists())
+
+            # 3) AI (v3 as P1) defeats Human (P2) via /api/game/ai_step with MCTS search telemetry -> auto-archived to all/
+            _, _, st_ai_win = self._req(base, '/api/game/new', 'POST', {
+                'ai_p1': 'v3', 'ai_p2': 'human', 'use_book': False, 'bottom_first': False, 'tester_name': '测试员C',
+            })
+            sid_aiw = st_ai_win['session_id']
+            sess_aiw = service._get_session(sid_aiw)
+            ai_win_path = self._play_to_one_move_before_p1_win(sess_aiw, ai_source='human')
+
+            class WinningV3Stub:
+                def think(self, board, player, ply=0, repetitions=None, *, time_limit=None):
+                    return list(ai_win_path), {
+                        'nodes': 64,
+                        'root_visits': 64,
+                        'root_q': 0.94,
+                        'max_depth': 7,
+                        'mean_depth': 4.2,
+                        'root_visited_actions': 3,
+                        'paths': [list(ai_win_path)],
+                        'visits': [64],
+                        'priors': [0.85],
+                        'policy': [1.0],
+                        'child_q': [0.96],
+                    }
+
+            service.engines._wrapped[('v3', False)] = WinningV3Stub()
+            _, _, st_aiw_end = self._req(base, '/api/game/ai_step', 'POST', {'session_id': sid_aiw, 'think_level': 1})
+            tf_aiw = st_aiw_end['training_flags']
+            self.assertEqual(st_aiw_end['result']['winner'], 1)
+            self.assertTrue(tf_aiw['auto_archived'])
+            self.assertTrue(tf_aiw['ai_beat_human'])
+            self.assertFalse(tf_aiw['human_beat_ai'])
+            self.assertFalse(tf_aiw['human_beat_v3'])
+            self.assertEqual(tf_aiw['archive_subdir'], 'all')
+            sub_id_aiw = tf_aiw['submitted_id']
+            self.assertTrue(sub_id_aiw.startswith('loss_v3_p2_'))
+            aiw_rec = json.loads((sub_dir / 'all' / f'{sub_id_aiw}.json').read_text(encoding='utf-8'))
+            self.assertEqual(aiw_rec['step_records'][-1]['ai_search']['root_q_p1'], 0.94)
+            self.assertEqual(aiw_rec['winrate_curve'][-2]['v3_root_q_p1'], 0.94)
+            self.assertFalse((sub_dir / 'human_beat_v3' / f'{sub_id_aiw}.json').exists())
+
+            # Filter endpoints: human_beat_v3 = 1, human_beat_ai = 2, all = 3
+            _, _, lst_v3 = self._req(base, '/api/submissions?only=human_beat_v3')
+            _, _, lst_ai = self._req(base, '/api/submissions?only=human_beat_ai')
+            self.assertEqual(lst_v3['human_beat_v3_count'], 1)
+            self.assertEqual(lst_v3['human_beat_ai_count'], 2)
+            self.assertEqual(lst_v3['total_count'], 3)
+            self.assertEqual(len(lst_v3['items']), 1)
+            self.assertEqual(len(lst_ai['items']), 2)
+
+            # Detail endpoint returns full winrate_curve and blocks path traversal
+            _, _, detail = self._req(base, f'/api/submissions/detail?id={sub_id_v3}')
+            self.assertEqual(detail['submission_id'], sub_id_v3)
+            self.assertEqual(len(detail['winrate_curve']), rec['ply'] + 1)
+            with self.assertRaises(HTTPError) as bad_ctx:
+                self._req(base, '/api/submissions/detail?id=../config')
+            self.assertEqual(bad_ctx.exception.code, 400)
+
+            # Export human_beat_ai JSONL includes both games
+            _, hdrs_ai, raw_ai = self._req(base, '/api/submissions/export?only=human_beat_ai')
+            self.assertIn('human_beat_ai_121.jsonl', hdrs_ai.get('Content-Disposition', ''))
+            self.assertEqual(len([ln for ln in raw_ai.splitlines() if ln.strip()]), 2)
+
+            # Full history121_exclusions compatibility check across all/, human_beat_v3/, human_beat_other_ai/, config.json, submissions.jsonl
+            import history121_exclusions as hexcl
+            manifest = hexcl.collect_history(sub_dir)
+            self.assertEqual(manifest['issues'], [])
+            self.assertEqual(manifest['incomplete'], [])
+            self.assertEqual(manifest['coverage'].get('replayed_records'), 3)
+            self.assertEqual(manifest['coverage'].get('duplicate_content_files_skipped'), 2)
+
+
 if __name__ == '__main__':
     unittest.main()
