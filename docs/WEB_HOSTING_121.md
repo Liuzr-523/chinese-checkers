@@ -66,15 +66,14 @@ cd /Users/liuzirui/Desktop/py/chinese-checkers
 
 ---
 
-## 三、查看专家测试棋谱与备注
+## 三、查看与导出专家提交棋谱（重点收录“人类战胜现役 v3”）
 
-所有对局自动以 JSON 格式保存在本机：
-
-```text
-/Users/liuzirui/Desktop/py/chinese-checkers/logs/expert_web_games/
-```
-
-每个文件包含完整 `strict121` 走法 `moves`、每步来源（`human` / `opening_book` / `engine:v3` / `engine:c_pvs`）、耗时 `elapsed_ms`、终局 `winner`/`reason` 及专家填写的 `notes` 备注。
+1. **普通对局流水**自动保存在本机：`logs/expert_web_games/`
+2. **正式提交的专家棋谱**经服务端 `strict121` 完整重放校验与去悔棋清洗后归档至：`logs/expert_submissions/`（支持环境变量 `CC121_SUBMISSIONS_DIR` 覆盖）：
+   - `logs/expert_submissions/human_beat_v3/`：**重点目录！专门收录「人类在真实终局中战胜现役神经网络 v3」的高价值专家棋谱**（同时标注先/后手、AI 思考档位、是否无悔棋/盲测未开分析、`v3` 模型 SHA-256 与整条轨迹 SHA-256）；
+   - `logs/expert_submissions/all/`：全部已提交对局（含中盘/其他 AI 对局）；
+   - `logs/expert_submissions/submissions.jsonl`：提交索引账本。
+3. **网页端一键查看与导出**：点击页面右下角「**提交棋谱**」→ 切到「**已提交棋谱库**」，可直接查看累计胜 `v3` 局数，并点击「**导出胜 v3**」下载 `human_beat_v3_121.jsonl`（即使部署在云端容器也能随时一键下载回本地用于后续训练审计）。
 
 ## 四、注意事项
 

@@ -59,11 +59,16 @@ class Web121ServerTests(unittest.TestCase):
                 srv.think_seconds(invalid)
         self.assertIsNone(srv.think_seconds(None))
 
-    def _start_server(self, token='', log_dir=None, analysis_factory=FakeAnalysis):
+    def _start_server(self, token='', log_dir=None, submissions_dir=None, analysis_factory=FakeAnalysis):
         fake_v3 = FakeEngine('fake-v3', book_hit=False)
         fake_c = FakeEngine('fake-c', book_hit=False)
         pool = srv.EnginePool(factories={'v3': lambda: fake_v3, 'c_pvs': lambda: fake_c, 'python': lambda: fake_c})
-        service = srv.Web121Service(engine_pool=pool, analysis_factory=analysis_factory, log_dir=log_dir)
+        service = srv.Web121Service(
+            engine_pool=pool,
+            analysis_factory=analysis_factory,
+            log_dir=log_dir,
+            submissions_dir=submissions_dir,
+        )
         httpd, _ = srv.create_server(host='127.0.0.1', port=0, service=service, token=token)
         port = httpd.server_address[1]
         thread = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -256,6 +261,150 @@ class Web121ServerTests(unittest.TestCase):
         self.assertEqual(st_sec['ply'], 1)
         self.assertEqual(st_sec['player'], 2)
         self.assertIn('ai_move', st_sec)
+
+    def test_submit_expert_record_prioritizes_human_beat_v3_and_verifies_replay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = Path(tmp) / 'games'
+            sub_dir = Path(tmp) / 'submissions'
+            base, service, _ = self._start_server(log_dir=log_dir, submissions_dir=sub_dir)
+
+            # Classification guard checks (never mislabel draw / max_ply / AI win as human_beat_v3)
+            self.assertTrue(srv.classify_game_for_training({1: 'human', 2: 'v3'}, 1, 'all_pieces_in_goal')['human_beat_v3'])
+            self.assertTrue(srv.classify_game_for_training({1: 'v3', 2: 'human'}, 2, 'all_pieces_in_goal')['human_beat_v3'])
+            self.assertFalse(srv.classify_game_for_training({1: 'human', 2: 'v3'}, 2, 'all_pieces_in_goal')['human_beat_v3'])
+            self.assertFalse(srv.classify_game_for_training({1: 'human', 2: 'v3'}, 0, 'max_ply')['human_beat_v3'])
+            self.assertFalse(srv.classify_game_for_training({1: 'human', 2: 'v3'}, 0, 'equal_turn_goal_draw')['human_beat_v3'])
+            self.assertFalse(srv.classify_game_for_training({1: 'human', 2: 'c_pvs'}, 1, 'all_pieces_in_goal')['human_beat_v3'])
+
+            # 1) Create a game, verify 0-ply submission is rejected
+            _, _, st0 = self._req(base, '/api/game/new', 'POST', {
+                'ai_p1': 'human', 'ai_p2': 'v3', 'use_book': False, 'bottom_first': True, 'tester_name': '测试大师',
+            })
+            sid_ongoing = st0['session_id']
+            with self.assertRaises(HTTPError) as ctx0:
+                self._req(base, '/api/game/submit', 'POST', {'session_id': sid_ongoing})
+            self.assertEqual(ctx0.exception.code, 400)
+
+            # Play, undo, open analysis, then play again and submit midgame -> clean_blind_test must be False and paths must exclude undone moves
+            p_first = st0['legal_moves'][next(iter(st0['legal_moves']))][0]
+            self._req(base, '/api/game/move', 'POST', {'session_id': sid_ongoing, 'path': p_first, 'auto_ai': True})
+            self._req(base, '/api/game/undo', 'POST', {'session_id': sid_ongoing})
+            self._req(base, f'/api/game/analysis?session_id={sid_ongoing}&enabled=1')
+            self._req(base, '/api/game/move', 'POST', {'session_id': sid_ongoing, 'path': p_first, 'auto_ai': True})
+            _, _, sub_mid = self._req(base, '/api/game/submit', 'POST', {
+                'session_id': sid_ongoing, 'tester_name': '测试大师', 'note': '中盘测试提交',
+            })
+            self.assertTrue(sub_mid['ok'])
+            self.assertFalse(sub_mid['human_beat_v3'])
+            self.assertFalse(sub_mid['clean_blind_test'])
+            self.assertEqual(sub_mid['training_tier'], 'human_vs_v3_other')
+            self.assertEqual(sub_mid['human_beat_v3_count'], 0)
+            self.assertEqual(sub_mid['total_submissions'], 1)
+            mid_file = sub_dir / 'all' / f"{sub_mid['submission_id']}.json"
+            self.assertTrue(mid_file.is_file())
+            mid_rec = json.loads(mid_file.read_text(encoding='utf-8'))
+            self.assertEqual(len(mid_rec['paths']), 2)  # undone moves stripped
+            self.assertEqual(mid_rec['undo_count'], 1)
+            self.assertTrue(mid_rec['analysis_used'])
+            self.assertFalse((sub_dir / 'human_beat_v3').exists())
+
+            # 2) Play a complete real strict121 game where Human (P1) legitimately beats v3 (P2)
+            # Use greedy advance for P1 and minimal moves for P2 via direct session play to reach genuine all_pieces_in_goal
+            _, _, st_win = self._req(base, '/api/game/new', 'POST', {
+                'ai_p1': 'human', 'ai_p2': 'v3', 'use_book': False, 'bottom_first': True, 'tester_name': '跳棋高手',
+            })
+            sid_win = st_win['session_id']
+            sess = service._get_session(sid_win)
+
+            def dist_to_tip(pos, tip):
+                q1, r1 = r.COORDS[pos]
+                q2, r2 = r.COORDS[tip]
+                return max(abs(q1 - q2), abs(r1 - r2), abs((q1 + r1) - (q2 + r2)))
+
+            # Construct a real legal game where P1 rapidly fills GOAL[1] while P2 stays back
+            for _ in range(180):
+                w, _ = sess.game.result()
+                if w is not None:
+                    break
+                p = sess.game.player
+                moves = r.get_all_moves(sess.game.board, p)
+                if p == 1:
+                    # Prefer moves that move pieces closer to tip 120 and into GOAL[1]
+                    chosen = max(
+                        moves,
+                        key=lambda sp: (
+                            (sp[1][-1] in r.GOAL[1]) - (sp[0] in r.GOAL[1]),
+                            dist_to_tip(sp[0], 120) - dist_to_tip(sp[1][-1], 120),
+                            r.COORDS[sp[1][-1]][1] - r.COORDS[sp[0]][1],
+                        ),
+                    )[1]
+                else:
+                    # Keep P2 slow (move backward/sideways away from tip 0) without repeating
+                    chosen = min(
+                        moves,
+                        key=lambda sp: (
+                            sess.game.repetitions.get((tuple(r.apply_move(sess.game.board, sp[1])), 1), 0),
+                            dist_to_tip(sp[0], 0) - dist_to_tip(sp[1][-1], 0),
+                        ),
+                    )[1]
+                rec = {'ply': sess.game.ply, 'player': p, 'path': list(chosen), 'source': 'human' if p == 1 else 'engine:v3'}
+                sess.game.play(chosen)
+                sess.moves_log.append(rec)
+                sess.active_moves.append(dict(rec))
+
+            final_winner, final_reason = sess.game.result()
+            self.assertEqual(final_winner, 1, f'Expected P1 win, got {(final_winner, final_reason)}')
+            self.assertNotEqual(final_reason, 'max_ply')
+
+            # Check serialized state flags highlight human_beat_v3
+            _, _, st_end = self._req(base, f'/api/game/state?session_id={sid_win}')
+            self.assertTrue(st_end['training_flags']['human_beat_v3'])
+            self.assertTrue(st_end['training_flags']['clean_blind_test'])
+
+            # Formally submit the winning game
+            _, _, sub_win = self._req(base, '/api/game/submit', 'POST', {
+                'session_id': sid_win, 'tester_name': '跳棋高手', 'note': '后排接力破局击败v3',
+            })
+            self.assertTrue(sub_win['human_beat_v3'])
+            self.assertEqual(sub_win['training_tier'], 'priority_human_beat_v3')
+            self.assertTrue(sub_win['clean_blind_test'])
+            self.assertTrue(sub_win['replay_verified'])
+            self.assertEqual(sub_win['human_beat_v3_count'], 1)
+            self.assertEqual(sub_win['total_submissions'], 2)
+            self.assertTrue((sub_dir / 'human_beat_v3' / f"{sub_win['submission_id']}.json").is_file())
+
+            # Idempotent re-submit on same snapshot updates note without inflating count
+            _, _, sub_win2 = self._req(base, '/api/game/submit', 'POST', {
+                'session_id': sid_win, 'tester_name': '跳棋高手', 'note': '补充：中盘3连跳关键',
+            })
+            self.assertTrue(sub_win2['updated'])
+            self.assertEqual(sub_win2['submission_id'], sub_win['submission_id'])
+            self.assertEqual(sub_win2['human_beat_v3_count'], 1)
+            self.assertEqual(sub_win2['total_submissions'], 2)
+
+            # List & filter endpoints
+            _, _, lst_v3 = self._req(base, '/api/submissions?only=human_beat_v3')
+            self.assertEqual(lst_v3['human_beat_v3_count'], 1)
+            self.assertEqual(lst_v3['total_count'], 2)
+            self.assertEqual(len(lst_v3['items']), 1)
+            self.assertEqual(lst_v3['items'][0]['submit_note'], '补充：中盘3连跳关键')
+
+            # Export JSONL endpoint
+            _, hdrs, raw_jsonl = self._req(base, '/api/submissions/export?only=human_beat_v3')
+            self.assertIn('human_beat_v3_121.jsonl', hdrs.get('Content-Disposition', ''))
+            exported_rows = [json.loads(line) for line in raw_jsonl.splitlines() if line.strip()]
+            self.assertEqual(len(exported_rows), 1)
+            self.assertEqual(exported_rows[0]['trajectory_sha256'], sub_win['trajectory_sha256'])
+            self.assertEqual(len(exported_rows[0]['paths']), sess.game.ply)
+
+            # Verify full compatibility with history121_exclusions (zero issues / zero incomplete / all plies replayed)
+            import history121_exclusions as hexcl
+            manifest = hexcl.collect_history(sub_dir)
+            self.assertEqual(manifest['issues'], [])
+            self.assertEqual(manifest['incomplete'], [])
+            self.assertEqual(manifest['coverage'].get('replayed_records'), 2)
+            self.assertEqual(manifest['coverage'].get('duplicate_content_files_skipped'), 1)
+            self.assertGreaterEqual(len(manifest['orbits']), sess.game.ply)
 
 
 if __name__ == '__main__':

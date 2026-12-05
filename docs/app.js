@@ -110,6 +110,8 @@
     analysisAbort: null,
     focusedCandPathKey: null,
     pollTimer: null,
+    submitFilter: 'human_beat_v3',
+    autoPromptedWinKey: '',
     draft: {
       ai1: 'human',
       ai2: 'v3',
@@ -185,10 +187,28 @@
     serverTestMsg: $('server-test-msg'),
     modalNote: $('modal-note'),
     btnCloseNote: $('btn-close-note'),
+    tabSubmitGame: $('tab-submit-game'),
+    tabSubmissionsList: $('tab-submissions-list'),
+    tabSubCount: $('tab-sub-count'),
+    panelSubmitGame: $('panel-submit-game'),
+    panelSubmissionsList: $('panel-submissions-list'),
+    submitSummaryBox: $('submit-summary-box'),
+    submitTierBadge: $('submit-tier-badge'),
+    submitSummaryDesc: $('submit-summary-desc'),
+    submitAuditChips: $('submit-audit-chips'),
     notePly: $('note-ply'),
+    inputSubmitTester: $('input-submit-tester'),
     inputNoteText: $('input-note-text'),
+    btnSubmitRecord: $('btn-submit-record'),
     btnSaveNote: $('btn-save-note'),
     noteStatus: $('note-status'),
+    statBeatV3: $('stat-beat-v3'),
+    statTotalSub: $('stat-total-sub'),
+    filterBeatV3: $('filter-beat-v3'),
+    filterAllSub: $('filter-all-sub'),
+    btnExportBeatV3: $('btn-export-beat-v3'),
+    btnExportAll: $('btn-export-all'),
+    submissionsList: $('submissions-list'),
   };
 
   function svgEl(tag, attrs = {}) {
@@ -806,19 +826,39 @@
       ? `第 ${g.turn_no} 回合 · ${g.ply} 手${g.last_source ? ' · ' + g.last_source : ''}`
       : (res.truncated ? `第 ${g.ply} 手 · 达到限步截断` : (res.winner === 0 ? '终局 · 真和棋' : `终局 · P${res.winner} 获胜`));
 
+    const tf = g.training_flags || {};
+    const beatV3 = Boolean(tf.human_beat_v3);
     el.btnUndo.disabled = state.busy || state.animating || !g.can_undo;
     el.btnNote.disabled = !state.sessionId;
+    el.btnNote.classList.toggle('highlight-win', beatV3 && !tf.already_submitted);
+    el.btnNote.textContent = tf.already_submitted ? '已提交' : (beatV3 ? '提交胜局' : '提交棋谱');
     el.btnToggleAnalysis.classList.toggle('active', state.analysisOpen);
     el.btnToggleAnalysis.textContent = state.analysisOpen ? '收起分析' : 'AI 分析';
 
     if (!ongoing) {
-      showBanner(
-        res.truncated ? 'warn' : 'done',
-        res.text || `对局结束（${res.reason}）`,
-        '写复盘备注',
-        () => openNoteModal()
-      );
-      el.boardTip.textContent = `终局原因：${res.reason}（本局棋谱已自动保存在主机本地）`;
+      if (beatV3) {
+        showBanner(
+          'done',
+          tf.already_submitted
+            ? '精彩胜利！本局击败现役 v3 的棋谱已归入重点专家库'
+            : '精彩胜利！你击败了现役神经网络 v3 — 欢迎提交为重点专家棋谱',
+          tf.already_submitted ? '查看棋谱库' : '立即提交棋谱',
+          () => openNoteModal({ tab: tf.already_submitted ? 'list' : 'submit' })
+        );
+        const promptKey = `${g.session_id}:${g.ply}:${g.generation}`;
+        if (!tf.already_submitted && state.autoPromptedWinKey !== promptKey && !state.animating) {
+          state.autoPromptedWinKey = promptKey;
+          setTimeout(() => openNoteModal({ tab: 'submit' }), 350);
+        }
+      } else {
+        showBanner(
+          res.truncated ? 'warn' : 'done',
+          res.text || `对局结束（${res.reason}）`,
+          '提交本局棋谱',
+          () => openNoteModal({ tab: 'submit' })
+        );
+      }
+      el.boardTip.textContent = `终局原因：${res.reason}（点击右下角可正式提交棋谱供训练复盘）`;
     } else if (state.busy && (g.need_ai || state.optimisticBoard)) {
       el.boardTip.textContent = '已落子，等待本地 AI 回应…';
     } else if (state.selected !== null) {
@@ -1348,12 +1388,143 @@
     el.modalSettings.classList.add('hidden');
   }
 
-  function openNoteModal() {
-    el.notePly.textContent = state.game ? String(state.game.ply) : '0';
+  function switchSubmitTab(tab) {
+    const isList = tab === 'list';
+    el.tabSubmitGame.classList.toggle('active', !isList);
+    el.tabSubmissionsList.classList.toggle('active', isList);
+    el.panelSubmitGame.classList.toggle('hidden', isList);
+    el.panelSubmissionsList.classList.toggle('hidden', !isList);
+    if (isList) {
+      loadSubmissions();
+    }
+  }
+
+  function renderSubmitSummary() {
+    const g = state.game;
+    const tf = (g && g.training_flags) || {};
+    const ply = g ? g.ply : 0;
+    const beatV3 = Boolean(tf.human_beat_v3);
+    el.notePly.textContent = String(ply);
+    el.submitSummaryBox.className = `submit-summary-box${beatV3 ? ' priority' : ''}`;
+    el.submitTierBadge.className = `tier-badge${beatV3 ? ' priority' : ''}`;
+
+    if (beatV3) {
+      el.submitTierBadge.textContent = '重点收录 · 人类战胜现役 v3';
+      el.submitSummaryDesc.textContent = '恭喜击败现役神经网络 v3！提交后将做 strict121 完整重放校验，并优先归入 human_beat_v3 重点专家棋谱库供未来学习训练。';
+    } else if (g && g.result && g.result.winner !== null) {
+      el.submitTierBadge.textContent = g.result.truncated ? '限步截断对局' : '真实终局对局';
+      el.submitSummaryDesc.textContent = '服务端将重放校验完整走法后归档；若想收集重点专家棋谱，欢迎挑战击败现役神经网络 v3！';
+    } else {
+      el.submitTierBadge.textContent = '进行中对局';
+      el.submitSummaryDesc.textContent = '当前对局尚未结束：你现在就可以提交已走出的局面，或下完终局后再提交完整专家棋谱。';
+    }
+
+    const chips = [];
+    if (g) {
+      chips.push({ text: `${g.ai_short['1']} vs ${g.ai_short['2']}`, clean: false });
+      chips.push({ text: tf.undo_count === 0 ? '无悔棋' : `悔棋 ${tf.undo_count} 次`, clean: tf.undo_count === 0 });
+      chips.push({ text: tf.analysis_used ? '曾开 AI 分析' : '盲测未开分析', clean: !tf.analysis_used });
+      chips.push({ text: g.use_book ? '开局库：开' : '开局库：关', clean: false });
+      if (tf.already_submitted) {
+        chips.push({ text: `已提交 ${tf.submitted_id}`, clean: true });
+      }
+    }
+    el.submitAuditChips.innerHTML = chips
+      .map((c) => `<span class="audit-chip${c.clean ? ' clean' : ''}">${c.text}</span>`)
+      .join('');
+
+    el.btnSubmitRecord.disabled = !g || ply <= 0;
+    el.btnSubmitRecord.textContent = tf.already_submitted
+      ? '更新已提交棋谱备注'
+      : (beatV3 ? '提交为重点专家棋谱（胜 v3）' : '提交本局棋谱（校验入库）');
+  }
+
+  function formatTimestamp(ts) {
+    if (!ts) return '';
+    const d = new Date(ts * 1000);
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function escapeHtml(str) {
+    return String(str || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  async function loadSubmissions() {
+    if (!state.connected) return;
+    el.submissionsList.innerHTML = '<div class="empty-tip">正在读取已提交棋谱…</div>';
+    try {
+      const data = await apiFetch(`/api/submissions?only=${encodeURIComponent(state.submitFilter)}&limit=50`);
+      el.statBeatV3.textContent = String(data.human_beat_v3_count || 0);
+      el.statTotalSub.textContent = String(data.total_count || 0);
+      el.tabSubCount.textContent = String(data.human_beat_v3_count || data.total_count || 0);
+
+      const items = data.items || [];
+      if (!items.length) {
+        el.submissionsList.innerHTML = `<div class="empty-tip">${
+          state.submitFilter === 'human_beat_v3'
+            ? '暂无「人类战胜现役 v3」的已提交棋谱，赢下 v3 后点击提交即可重点收录！'
+            : '暂无已提交棋谱'
+        }</div>`;
+        return;
+      }
+      el.submissionsList.innerHTML = items.map((item) => {
+        const beat = Boolean(item.human_beat_v3);
+        const resText = item.result && item.result.text
+          ? item.result.text.replace('规则确定结果：', '')
+          : '进行中提交';
+        const sideDesc = item.human_side === 1 ? '人类先手' : item.human_side === 2 ? '人类后手' : '对局';
+        const cleanTag = item.clean_blind_test ? '纯盲测·无悔棋' : `悔棋${item.undo_count || 0}${item.analysis_used ? '·开过分析' : ''}`;
+        const noteHtml = item.submit_note ? `<div class="sub-item-note">${escapeHtml(item.submit_note)}</div>` : '';
+        return `
+          <div class="sub-item${beat ? ' priority' : ''}">
+            <div class="sub-item-head">
+              <strong>${escapeHtml(item.tester_name || '匿名专家')}</strong>
+              <span class="tier-badge${beat ? ' priority' : ''}">${beat ? '重点 · 人类胜 v3' : escapeHtml(resText)}</span>
+            </div>
+            <div class="sub-item-meta">
+              <span>${sideDesc} · ${item.ply} 手</span>
+              <span>${cleanTag}</span>
+              <span>${formatTimestamp(item.submitted_at)}</span>
+            </div>
+            ${noteHtml}
+          </div>
+        `;
+      }).join('');
+    } catch (err) {
+      el.submissionsList.innerHTML = `<div class="empty-tip">读取失败：${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  function exportSubmissions(only) {
+    const base = state.apiBase;
+    const q = new URLSearchParams({ only });
+    if (state.token) q.set('token', state.token);
+    const url = `${base}/api/submissions/export?${q.toString()}`;
+    window.open(url, '_blank');
+  }
+
+  function openNoteModal({ tab = 'submit' } = {}) {
+    el.inputSubmitTester.value = (state.game && state.game.tester_name) || state.draft.testerName || '';
     el.inputNoteText.value = '';
     el.noteStatus.textContent = '';
+    renderSubmitSummary();
     el.modalNote.classList.remove('hidden');
-    setTimeout(() => el.inputNoteText.focus(), 40);
+    switchSubmitTab(tab);
+    if (tab === 'submit') {
+      // Refresh badge count quietly in background
+      apiFetch('/api/submissions?only=all&limit=1')
+        .then((d) => {
+          el.tabSubCount.textContent = String(d.human_beat_v3_count || d.total_count || 0);
+          el.statBeatV3.textContent = String(d.human_beat_v3_count || 0);
+          el.statTotalSub.textContent = String(d.total_count || 0);
+        })
+        .catch(() => {});
+    }
   }
 
   function closeNoteModal() {
@@ -1527,11 +1698,71 @@
     }
   });
 
-  el.btnNote.addEventListener('click', openNoteModal);
+  el.btnNote.addEventListener('click', () => openNoteModal({ tab: 'submit' }));
   el.btnCloseNote.addEventListener('click', closeNoteModal);
   el.modalNote.addEventListener('click', (e) => { if (e.target === el.modalNote) closeNoteModal(); });
+  el.tabSubmitGame.addEventListener('click', () => switchSubmitTab('submit'));
+  el.tabSubmissionsList.addEventListener('click', () => switchSubmitTab('list'));
+
+  el.filterBeatV3.addEventListener('click', () => {
+    state.submitFilter = 'human_beat_v3';
+    el.filterBeatV3.classList.add('active');
+    el.filterAllSub.classList.remove('active');
+    loadSubmissions();
+  });
+  el.filterAllSub.addEventListener('click', () => {
+    state.submitFilter = 'all';
+    el.filterAllSub.classList.add('active');
+    el.filterBeatV3.classList.remove('active');
+    loadSubmissions();
+  });
+  el.btnExportBeatV3.addEventListener('click', () => exportSubmissions('human_beat_v3'));
+  el.btnExportAll.addEventListener('click', () => exportSubmissions('all'));
+
+  el.btnSubmitRecord.addEventListener('click', async () => {
+    if (!state.sessionId) return;
+    const tester = el.inputSubmitTester.value.trim();
+    const note = el.inputNoteText.value.trim();
+    if (tester) {
+      state.draft.testerName = tester;
+      localStorage.setItem(STORAGE_TESTER, tester);
+    }
+    el.btnSubmitRecord.disabled = true;
+    el.noteStatus.className = 'server-msg';
+    el.noteStatus.textContent = '正在校验 strict121 走法并提交入库…';
+    try {
+      const res = await apiFetch('/api/game/submit', {
+        method: 'POST',
+        body: JSON.stringify({
+          session_id: state.sessionId,
+          tester_name: tester,
+          note,
+        }),
+      });
+      // Sync local state flags so UI updates immediately
+      if (state.game && state.game.training_flags) {
+        state.game.training_flags.submitted_id = res.submission_id;
+        state.game.training_flags.already_submitted = true;
+        if (tester) state.game.tester_name = tester;
+      }
+      el.tabSubCount.textContent = String(res.human_beat_v3_count || res.total_submissions || 0);
+      el.noteStatus.className = 'server-msg';
+      el.noteStatus.textContent = res.human_beat_v3
+        ? `提交成功！已重放校验并重点收录至「人类胜 v3」专家库（累计 ${res.human_beat_v3_count} 局，编号 ${res.submission_id}）`
+        : `提交成功！已重放校验入库（累计 ${res.total_submissions} 局，编号 ${res.submission_id}）`;
+      renderSubmitSummary();
+      renderHeaderAndControls();
+    } catch (err) {
+      el.noteStatus.className = 'server-msg err';
+      el.noteStatus.textContent = err.message || '提交棋谱失败';
+    } finally {
+      el.btnSubmitRecord.disabled = !state.game || state.game.ply <= 0;
+    }
+  });
+
   el.btnSaveNote.addEventListener('click', async () => {
     const text = el.inputNoteText.value.trim();
+    const tester = el.inputSubmitTester.value.trim() || state.draft.testerName;
     if (!text) {
       el.noteStatus.className = 'server-msg err';
       el.noteStatus.textContent = '请先输入备注内容';
@@ -1543,12 +1774,11 @@
         body: JSON.stringify({
           session_id: state.sessionId,
           note: text,
-          tester_name: state.draft.testerName,
+          tester_name: tester,
         }),
       });
       el.noteStatus.className = 'server-msg';
-      el.noteStatus.textContent = '已保存到主机本地棋谱存档！';
-      setTimeout(closeNoteModal, 650);
+      el.noteStatus.textContent = '已保存到本局流水备注（如需归入专家库请点左侧「提交本局棋谱」）';
     } catch (err) {
       el.noteStatus.className = 'server-msg err';
       el.noteStatus.textContent = err.message || '保存失败';
